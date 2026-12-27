@@ -1,0 +1,68 @@
+name: Trivy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '38 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Проверка безопасности
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Установить Trivy
+        env:
+          TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 # 0.77.0
+        run: |
+          container=$(docker create "$TRIVY_IMAGE")
+          trap 'docker rm "$container" > /dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/trivy"
+          docker cp "$container:/usr/local/bin/trivy" "$RUNNER_TEMP/trivy/trivy"
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+
+      - name: Проверить зависимости, секреты и конфигурацию
+        run: |
+          report="$RUNNER_TEMP/trivy.json"
+          trivy fs --scanners vuln,secret,misconfig --include-dev-deps --list-all-pkgs \
+            --format json --output "$report" .
+
+          # Разрешаем только нужные поля. В исходном JSON могут быть фрагменты кода и секреты.
+          jq '{
+            CreatedAt,
+            Results: [.Results[]? | {
+              Class, Type, PackageCount: (.Packages | length),
+              Vulnerabilities: [.Vulnerabilities[]? | {Severity, VulnerabilityID, PkgName, InstalledVersion, FixedVersion}],
+              Secrets: [.Secrets[]? | {Severity, RuleID, StartLine}],
+              Misconfigurations: [.Misconfigurations[]? | select(.Status == "FAIL") | {Severity, ID}]
+            }]
+          }' "$report" > "$RUNNER_TEMP/trivy-report.json"
+
+          jq -r '.Results[]? | .Target as $file |
+            (.Vulnerabilities[]? | [.Severity, $file, .VulnerabilityID, .PkgName, .InstalledVersion, .FixedVersion]),
+            (.Secrets[]? | [.Severity, $file, .RuleID, .StartLine]),
+            (.Misconfigurations[]? | select(.Status == "FAIL") | [.Severity, $file, .ID])
+            | @tsv' "$report"
+
+      - name: Сохранить отчёт без исходного кода и значений секретов
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: ${{ runner.temp }}/trivy-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Завершить проверку с ошибкой при HIGH или CRITICAL
+        run: |
+          trivy convert --scanners vuln,secret,misconfig --table-mode summary \
+            --format table --severity HIGH,CRITICAL --exit-code 1 "$RUNNER_TEMP/trivy.json"
