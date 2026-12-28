@@ -113,8 +113,12 @@ jobs:
           trap 'docker compose down --volumes' EXIT
           docker compose up -d --no-build --wait --wait-timeout 60
           test "$(docker compose exec -T web id -u)" -gt 0
-          curl --fail --silent --show-error "http://127.0.0.1:$WEB_BIND_PORT/" | grep -q 'id="root"'
-          curl --fail --silent --show-error "http://127.0.0.1:$WEB_BIND_PORT/sw.js" | grep -q 'assets/index-'
+          web_url="http://127.0.0.1:$WEB_BIND_PORT"
+          html=$(curl --fail --silent --show-error "$web_url/")
+          printf '%s\n' "$html" | grep -q 'id="root"'
+          bundle=$(printf '%s\n' "$html" | sed -n 's|.*src="/\(assets/index-[^"]*\.js\)".*|\1|p')
+          test -n "$bundle"
+          curl --fail --silent --show-error "$web_url/sw.js" | grep -Fq "url:\"$bundle\""
 
   e2e:
     name: Browser E2E (${{ matrix.browser }})
