@@ -106,6 +106,20 @@ jobs:
       - name: Verify ledger persistence in recreated production containers
         run: python3 infra/tests/test_ledger_persistence.py
 
+      - name: Verify container health and non-root web server
+        env:
+          COMPOSE_FILE: infra/docker-compose.yml
+        run: |
+          trap 'docker compose down --volumes' EXIT
+          docker compose up -d --no-build --wait --wait-timeout 60
+          test "$(docker compose exec -T web id -u)" -gt 0
+          web_url="http://127.0.0.1:$WEB_BIND_PORT"
+          html=$(curl --fail --silent --show-error "$web_url/")
+          printf '%s\n' "$html" | grep -q 'id="root"'
+          bundle=$(printf '%s\n' "$html" | sed -n 's|.*src="/\(assets/index-[^"]*\.js\)".*|\1|p')
+          test -n "$bundle"
+          curl --fail --silent --show-error "$web_url/sw.js" | grep -Fq "url:\"$bundle\""
+
   e2e:
     name: Browser E2E (${{ matrix.browser }})
     runs-on: ubuntu-latest

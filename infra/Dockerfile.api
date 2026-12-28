@@ -19,4 +19,6 @@ RUN mkdir -p /data /diagnostics && chown node:node /data /diagnostics
 USER node
 # Assert the deployed production artifact contains the explicit optional SDK dependency and SQL.
 RUN node --input-type=module -e "await import('ws'); await import('openai/resources/live/sideband/ws'); const {openUsageDatabase}=await import('./dist/persistence/database.js'); const db=openUsageDatabase(':memory:'); db.close()"
+HEALTHCHECK --interval=10s --timeout=3s --retries=5 --start-period=5s \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:3001/health').then((response) => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
 CMD ["node", "dist/server.js"]
