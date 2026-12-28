@@ -5,6 +5,7 @@ import type { DiagnosticData } from "../../../../types/diagnostics.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { transaction } from "../persistence/database.js";
+import { LIVE_MODEL } from "../openai/createLiveSession.js";
 import { assignPricingPolicyVersion, PRICING_POLICIES, type PricingPolicy } from "../reports/pricingPolicy.js";
 import { CLEANUP_RETRY_TTL_MS, DEFAULT_LEDGER_POLICY, LedgerError,
   type AttemptInput, type CleanupReason, type CloseObservation, type ConversationRow,
@@ -123,8 +124,8 @@ export class UsageLedger {
     }
     const generation = Number(this.db.prepare("SELECT COALESCE(MAX(generation),0)+1 AS n FROM live_sessions WHERE conversation_id=?").get(c.id)!.n);
     this.db.prepare(`INSERT INTO live_sessions(id,conversation_id,generation,state,initial_mode,start_reason,model,transport,prompt_version,app_version,creation_requested_at,resume_claimed_at,resume_claim_expires_at,resume_claim_version,resume_outcome,usage_identity_version)
-      VALUES(?,?,?,'creating',?,?,'gpt-live-1','webrtc','silent-pre-interpreter-v1',?,?,?,?,?,?,?)`)
-      .run(id, c.id, generation, mode, reason, c.app_version, this.now(), resume ? this.now() : null, resume?.expires ?? null, resume?.version ?? null, resume ? "pending" : null, usageIdentityVersion ?? null);
+      VALUES(?,?,?,'creating',?,?,?,'webrtc','silent-pre-interpreter-v1',?,?,?,?,?,?,?)`)
+      .run(id, c.id, generation, mode, reason, LIVE_MODEL, c.app_version, this.now(), resume ? this.now() : null, resume?.expires ?? null, resume?.version ?? null, resume ? "pending" : null, usageIdentityVersion ?? null);
     this.observeAttempt(this.attempt(id), "registered");
     return this.attempt(id);
   }
@@ -174,7 +175,7 @@ export class UsageLedger {
       }
       const dispatchedAt = this.now();
       this.updateAttempt(id, { provider_request_dispatched_at: dispatchedAt, lease_id: leaseId, lease_expires_at: leaseExpiresAt,
-        pricing_policy_version: assignPricingPolicyVersion(s.model, dispatchedAt, this.pricingPolicies) });
+        model: LIVE_MODEL, pricing_policy_version: assignPricingPolicyVersion(LIVE_MODEL, dispatchedAt, this.pricingPolicies) });
       const dispatched = this.attempt(id);
       this.observeAttempt(dispatched, "dispatched");
       return dispatched;

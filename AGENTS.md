@@ -102,7 +102,7 @@ session recovery/accounting metadata and language preferences.
    the right UI loaded. Check a screenshot too.
 4. With the API's same Node runtime, `.env`, OpenAI SDK and proxy settings, make a
    read-only `models.list()` request outside the sandbox. Confirm HTTP 200 and
-   `gpt-live-1` visibility without creating a paid session or exposing the key.
+   `gpt-live-1.2` visibility without creating a paid session or exposing the key.
 
 Report exactly what was verified; leave real speech testing to the user unless
 they request it.

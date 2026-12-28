@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { UsageLedger } from "../src/accounting/UsageLedger.js";
 import { DEFAULT_LEDGER_POLICY } from "../src/accounting/types.js";
 import { usageReportSchema } from "../src/accounting/mergeUsage.js";
+import { LIVE_MODEL } from "../src/openai/createLiveSession.js";
 import { openUsageDatabase } from "../src/persistence/database.js";
 import { buildUnitEconomicsReport } from "../src/reports/unitEconomics.js";
 import { assignPricingPolicyVersion, estimateCurrentPriceScenario, estimateHistoricalCost, type PricingPolicy } from "../src/reports/pricingPolicy.js";
@@ -205,30 +206,30 @@ describe("cross-conversation unit economics", () => {
 
 describe("versioned pricing policy", () => {
   const policies: readonly PricingPolicy[] = [
-    { version: "synthetic-gpt-live-v1", model: "gpt-live-1", currency: "USD", minorUnitDigits: 2, unit: "provider_minute",
+    { version: "synthetic-gpt-live-v1", model: LIVE_MODEL, currency: "USD", minorUnitDigits: 2, unit: "provider_minute",
       rateMinorUnitsPerMinute: 30, minimumBillableSeconds: 0, effectiveFrom: 1000, rounding: "half_up_minor_unit", evidence: { kind: "synthetic" } },
-    { version: "synthetic-gpt-live-v2", model: "gpt-live-1", currency: "USD", minorUnitDigits: 2, unit: "provider_minute",
+    { version: "synthetic-gpt-live-v2", model: LIVE_MODEL, currency: "USD", minorUnitDigits: 2, unit: "provider_minute",
       rateMinorUnitsPerMinute: 90, minimumBillableSeconds: 0, effectiveFrom: 2000, rounding: "half_up_minor_unit", evidence: { kind: "synthetic" } },
   ];
 
   it("uses the effective historical version and keeps an explicit current-price scenario separate", () => {
     const source = { providerFinalSeconds: 120 };
-    const savedVersion = assignPricingPolicyVersion("gpt-live-1", 1500, policies);
-    const historical = estimateHistoricalCost(source.providerFinalSeconds, "gpt-live-1", 1500, savedVersion, policies);
-    const current = estimateCurrentPriceScenario(source.providerFinalSeconds, "gpt-live-1", 2500, policies);
+    const savedVersion = assignPricingPolicyVersion(LIVE_MODEL, 1500, policies);
+    const historical = estimateHistoricalCost(source.providerFinalSeconds, LIVE_MODEL, 1500, savedVersion, policies);
+    const current = estimateCurrentPriceScenario(source.providerFinalSeconds, LIVE_MODEL, 2500, policies);
 
     expect(historical).toMatchObject({ status: "estimated", policyVersion: "synthetic-gpt-live-v1", currency: "USD", amountMinorUnits: "60" });
-    expect(estimateHistoricalCost(1, "gpt-live-1", 1500, savedVersion, policies)).toMatchObject({ amountMinorUnits: "1" });
+    expect(estimateHistoricalCost(1, LIVE_MODEL, 1500, savedVersion, policies)).toMatchObject({ amountMinorUnits: "1" });
     expect(current).toMatchObject({ status: "estimated", policyVersion: "synthetic-gpt-live-v2", currency: "USD", amountMinorUnits: "180" });
     expect(source.providerFinalSeconds).toBe(120);
   });
 
   it("applies an explicit minimum billable duration and exposes synthetic evidence", () => {
     const policy = { ...policies[0]!, minimumBillableSeconds: 15 };
-    expect(estimateHistoricalCost(1, "gpt-live-1", 1500, policy.version, [policy])).toMatchObject({
+    expect(estimateHistoricalCost(1, LIVE_MODEL, 1500, policy.version, [policy])).toMatchObject({
       status: "estimated", usageSeconds: 1, billableSeconds: 15, amountMinorUnits: "8", minorUnitDigits: 2, evidenceKind: "synthetic", evidence: { kind: "synthetic" },
     });
-    expect(estimateHistoricalCost(120, "gpt-live-1", 1500, policies[0]!.version, policies)).toMatchObject({
+    expect(estimateHistoricalCost(120, LIVE_MODEL, 1500, policies[0]!.version, policies)).toMatchObject({
       billableSeconds: 120, amountMinorUnits: "60", evidenceKind: "synthetic",
     });
   });
@@ -251,7 +252,7 @@ describe("versioned pricing policy", () => {
 
   it("rejects two versions activated for the same model at the same time", () => {
     const ambiguous = [policies[0]!, { ...policies[1]!, effectiveFrom: policies[0]!.effectiveFrom }];
-    expect(() => estimateCurrentPriceScenario(120, "gpt-live-1", 2500, ambiguous))
+    expect(() => estimateCurrentPriceScenario(120, LIVE_MODEL, 2500, ambiguous))
       .toThrow("duplicate_pricing_policy_activation");
   });
   it("keeps the dispatch-time policy for a late final and reports current price separately", () => {
@@ -290,9 +291,9 @@ describe("versioned pricing policy", () => {
   });
 
   it("does not fall forward when a saved historical policy is missing and never treats unknown usage as free", () => {
-    expect(estimateHistoricalCost(120, "gpt-live-1", 1500, "removed-policy", policies))
+    expect(estimateHistoricalCost(120, LIVE_MODEL, 1500, "removed-policy", policies))
       .toMatchObject({ status: "unavailable", reason: "missing_policy" });
-    expect(estimateHistoricalCost(null, "gpt-live-1", 1500, null, policies))
+    expect(estimateHistoricalCost(null, LIVE_MODEL, 1500, null, policies))
       .toMatchObject({ status: "unavailable", reason: "unknown_usage" });
     expect(estimateCurrentPriceScenario(120, "other-model", 2500, policies))
       .toMatchObject({ status: "unavailable", reason: "missing_policy" });

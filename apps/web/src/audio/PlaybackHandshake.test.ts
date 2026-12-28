@@ -85,6 +85,7 @@ class Harness {
     };
     Object.defineProperty(context, "currentTime", { get: () => this.audioTime });
     this.controller = new AudioController({
+      blockInputDuringPlayback: true,
       createAudioContext: () => context as unknown as AudioContext,
       getUserMedia: async () => stream(this.capture), nowMs: () => this.now,
       createPlaybackNode: () => {

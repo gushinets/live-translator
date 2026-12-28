@@ -17,7 +17,8 @@ describe("makeLiveSessionCreator", () => {
 
     expect(liveCreate).toHaveBeenCalledWith({
       session: {
-        model: "gpt-live-1",
+        model: "gpt-live-1.2",
+        speech_eagerness: "low",
         instructions: SILENT_PRE_INTERPRETER_PROMPT,
         store: false,
         audio: { output: { voice: "marin" } },

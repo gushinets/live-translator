@@ -34,6 +34,7 @@ document.querySelector("#start")!.addEventListener("click", async () => {
   };
   const inputTransitions: Window["audioHarness"]["inputTransitions"] = [];
   const controller = new AudioController({
+    blockInputDuringPlayback: new URLSearchParams(location.search).has("isolate"),
     createAudioContext: () => context,
     getUserMedia: async () => microphone.stream,
   });

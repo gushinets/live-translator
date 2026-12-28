@@ -67,6 +67,14 @@ describe("persistent provider ledger", () => {
     const s = ledger.requestCleanup(row.id, "cancelled");
     expect(s.state).toBe("closing"); expect(s.lease_released_at).toBeNull(); expect(s.close_confirmed).toBe(0);
   });
+  it.each(["gpt-live-1", "gpt-live-1.1"])("uses the current model for an attempt registered under %s", previousModel => {
+    const { c, row } = registered();
+    db.prepare("UPDATE live_sessions SET model = ? WHERE id = ?").run(previousModel, row.id);
+
+    const dispatched = ledger.dispatchProviderAttempt(owner, row.id, c.version, "lease", now + 1000);
+
+    expect(dispatched.model).toBe("gpt-live-1.2");
+  });
   it("keeps first cleanup reason and immutable seven-day expiry", () => {
     const { row } = dispatched(), first = ledger.requestCleanup(row.id, "hidden"); now += 10000;
     const second = ledger.requestCleanup(row.id, "user_end");

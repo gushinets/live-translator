@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { runtime } from "../../src/config/runtime";
 import { MockLiveHarness } from "./mockLiveHarness";
 
-test("localized guidance follows the capture gate through playback and its echo tail", async ({ page }, testInfo) => {
+test("localized guidance allows a correction while translation is playing", async ({ page }, testInfo) => {
   const harness = await MockLiveHarness.attach(page);
   await page.addInitScript(() => {
     localStorage.setItem("live-translator-owner-language", "ru");
@@ -21,8 +21,9 @@ test("localized guidance follows the capture gate through playback and its echo 
   await harness.outputDelta("Where is the train station?");
   await harness.bufferedPlayback(true);
   await harness.playbackActive();
-  await expect(page.getByTestId("participant-guidance-A")).toContainText("Сейчас ваша речь не записывается");
-  await expect(page.getByTestId("participant-guidance-B")).toContainText("Your speech is not being recorded");
+  await expect(page.getByTestId("participant-guidance-A")).toContainText("Дождитесь перевода");
+  await expect(page.getByTestId("participant-guidance-B")).toContainText("Listen to the translation");
+  expect(await harness.lastGateBCommand()).toBe("unmute");
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: width === 320 ? 640 : 844 });
     for (const side of ["A", "B"] as const) {
@@ -62,10 +63,10 @@ test("localized guidance follows the capture gate through playback and its echo 
     await page.keyboard.press(side === "A" ? "Tab" : "Shift+Tab");
     if (side === "B") await page.keyboard.press("Shift+Tab");
     await expect(guidance).toBeFocused();
-    await expect(guidance).toHaveAccessibleName(side === "A" ? "Идёт озвучка" : "Translation playing");
+    await expect(guidance).toHaveAccessibleName(side === "A" ? "Подождите" : "Listen to the translation");
     await expect(guidance).toHaveAccessibleDescription(side === "A"
-      ? "Подождите. Сейчас ваша речь не записывается."
-      : "Please wait. Your speech is not being recorded.");
+      ? "Дождитесь перевода."
+      : "Wait until playback finishes.");
     await page.keyboard.press("Home");
     await expect.poll(() => guidance.evaluate(el => el.scrollTop)).toBe(0);
     expect((await page.screenshot({ clip })).equals(unfocused), `${side} needs a visible keyboard focus indicator`).toBe(false);
@@ -86,19 +87,15 @@ test("localized guidance follows the capture gate through playback and its echo 
   await expect(page.getByRole("button", { name: "Завершить", exact: true })).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("playback-guidance-200-percent.png") });
+  await harness.sourceActive();
+  await harness.inputDelta("Я хочу дойти пешком.");
+  await expect(page.getByTestId("participant-guidance-A")).toContainText("Слушаю");
+  await expect(page.getByTestId("participant-pane-A")).toContainText("дойти пешком");
+  expect(await harness.lastGateBCommand()).toBe("unmute");
+  await harness.sourceQuiet();
   await harness.bufferedPlayback(false);
   await harness.playbackIdle();
-  await expect(page.getByTestId("participant-guidance-A")).toContainText("Ещё мгновение");
-  await expect(page.getByTestId("participant-guidance-B")).toContainText("One moment");
-  for (const side of ["A", "B"] as const) {
-    const guidance = page.getByTestId(`participant-guidance-${side}`);
-    expect(await guidance.evaluate(headingVisible)).toBe(true);
-    await guidance.evaluate(el => { el.scrollTop = el.scrollHeight; });
-  }
-  await harness.advance(runtime.playbackEchoTailMs - 1);
-  await expect(page.getByTestId("participant-status-A")).toHaveText("Ещё мгновение");
-  await expect(page.getByTestId("participant-status-B")).toHaveText("One moment");
-  await harness.advance(1);
+  await harness.advance(runtime.sourceTailGraceMs + runtime.playbackIdleMs + runtime.captionIdleMs);
   await expect(page.getByTestId("participant-guidance-A")).toContainText("Можно говорить");
   await expect(page.getByTestId("participant-guidance-B")).toContainText("You can speak");
   for (const side of ["A", "B"] as const) {
@@ -108,5 +105,5 @@ test("localized guidance follows the capture gate through playback and its echo 
   await page.getByRole("button", { name: "Завершить", exact: true }).click();
   await expect(page.getByTestId("participant-guidance-A")).toHaveCount(0);
   await expect(page.getByTestId("participant-guidance-B")).toHaveCount(0);
-  await expect(page.getByText("Подскажите, где находится вокзал?", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("participant-pane-A")).toContainText("где находится вокзал?");
 });

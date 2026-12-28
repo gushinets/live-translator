@@ -21,6 +21,8 @@ export interface MicrophoneSettingsDiagnostics {
 }
 
 export interface AudioControllerOptions {
+  /** Opt into microphone isolation for the duration of buffered playback and its echo tail. */
+  blockInputDuringPlayback?: boolean;
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
   audioElement?: HTMLAudioElement;
   createAudioContext?: () => AudioContext;
@@ -102,6 +104,7 @@ export class AudioController {
   ) => Promise<MediaStream>;
   private readonly createAudioContext: () => AudioContext;
   private readonly nowMs: () => number;
+  private readonly blockInputDuringPlayback: boolean;
   private readonly voiceActivityMonitor = new VoiceActivityMonitor();
   private readonly inputReopenEstimator = new VoiceActivityEstimator();
   private readonly playbackDetector = new PlaybackActivityDetector();
@@ -152,6 +155,7 @@ export class AudioController {
 
 
   constructor(options: AudioControllerOptions = {}) {
+    this.blockInputDuringPlayback = options.blockInputDuringPlayback ?? false;
     this.getUserMedia =
       options.getUserMedia ??
       ((constraints) => navigator.mediaDevices.getUserMedia(constraints));
@@ -557,10 +561,13 @@ export class AudioController {
                 reason: this.audioContext?.state !== "running" ? "not_running" : "speech" });
               return;
             }
-            const wasTail = this.playbackReleaseTimer !== null;
-            this.cancelPlaybackRelease();
-            this.blockPlaybackInput(true);
-            if (wasTail) this.onPlaybackInputBlocked?.();
+            // Keep the speaker's corrections on the outgoing track even after playback starts.
+            if (this.blockInputDuringPlayback) {
+              const wasTail = this.playbackReleaseTimer !== null;
+              this.cancelPlaybackRelease();
+              this.blockPlaybackInput(true);
+              if (wasTail) this.onPlaybackInputBlocked?.();
+            }
             if (this.playbackNode === node && !this.audioElement.muted && this.playbackGeneration === generation) {
               this.playbackRequestId = requestId;
               node.port.postMessage({ type: "playback", value: true, requestId, generation });

@@ -27,6 +27,7 @@ import {
 } from "../live/LiveEvents";
 import {
   buildAuthoritativeContext,
+  buildFirstSteering,
   buildInterpreterInstructions,
   buildSteering,
   buildUnfinishedTurnWarning,
@@ -389,7 +390,7 @@ export class SessionController {
       if (!languages.A || !languages.B || languages.A === languages.B) throw new Error("Invalid retained language pair");
       await live.appendInstructions(buildInterpreterInstructions({ A: languages.A, B: languages.B }), { kind: "startup_interpreter" });
       if (!current()) throw new Error("Resume cancelled");
-      await live.appendInstructions(buildSteering({ A: languages.A, B: languages.B }),
+      await live.appendInstructions(buildFirstSteering({ A: languages.A, B: languages.B }),
         { kind: "first_steering", sessionState: "suspended" });
       if (!current()) throw new Error("Resume cancelled");
     }
@@ -1207,7 +1208,7 @@ export class SessionController {
 
       try {
         await live.appendInstructions(
-          buildSteering(languages),
+          buildFirstSteering(languages),
           {
             kind: "first_steering",
             sessionState: this.currentSession.state,

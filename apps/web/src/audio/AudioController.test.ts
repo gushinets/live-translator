@@ -568,7 +568,7 @@ describe("buffered audio output", () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   });
   afterEach(() => { vi.restoreAllMocks(); });
-  function setup() {
+  function setup(options: { blockInputDuringPlayback?: boolean } = {}) {
     const context = new FakeAudioContext();
     const destinationStream = fakeStream(new FakeAudioTrack());
     const nodes: Array<FakeAudioNode & { port: { postMessage: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; onmessage: ((event: MessageEvent) => void) | null }; onprocessorerror: (() => void) | null }> = [];
@@ -580,6 +580,7 @@ describe("buffered audio output", () => {
     element.srcObject = null;
     element.load = vi.fn(); element.play = vi.fn(async () => {}); element.pause = vi.fn();
     const controller = new AudioController({
+      ...options,
       audioElement: element, createAudioContext: () => context as unknown as AudioContext,
       getUserMedia: async () => fakeStream(new FakeAudioTrack()),
       createPlaybackNode: () => {
@@ -677,9 +678,37 @@ describe("buffered audio output", () => {
     const generation = node.port.postMessage.mock.calls.filter(([m]) => m.generation !== undefined).at(-1)![0].generation;
     node.port.onmessage!({ data: { type: "playback", value, requestId, generation } } as MessageEvent);
   }
+  it("keeps capture and voice detection live across playback but respects explicit mute", async () => {
+    vi.useFakeTimers();
+    const { controller, context, nodes } = setup();
+    try {
+      await controller.primeOutput(); await controller.startCapture();
+      controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
+      const track = controller.getCaptureStream()!.getAudioTracks()[0]!;
+      const analysis = context.sourceStreams[0]!.getAudioTracks()[0]!;
+      const voice = vi.fn(); controller.onVoiceActivity = voice;
+      const blocked = vi.fn(); controller.onPlaybackInputBlocked = blocked;
+      await vi.advanceTimersByTimeAsync(100);
+      sendPlayback(nodes[0]!, true);
+      expect(nodes[0]!.port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ type: "playback", value: true }));
+      expect(track.enabled).toBe(true);
+      expect(analysis.enabled).toBe(true);
+      context.analysers[0]!.fill(.08);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(voice).toHaveBeenCalledWith(expect.objectContaining({ active: true }));
+      sendPlayback(nodes[0]!, false);
+      expect(track.enabled).toBe(true);
+      expect(controller.playbackInputState).toBe("idle");
+      expect(blocked).not.toHaveBeenCalled();
+      controller.setCaptureEnabled(false);
+      await vi.advanceTimersByTimeAsync(runtime.playbackEchoTailMs + 1);
+      expect(track.enabled).toBe(false);
+      expect(analysis.enabled).toBe(false);
+    } finally { controller.dispose(); vi.useRealTimers(); }
+  });
   it("splits microphone levels at both playback-input gate transitions", async () => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup(), emit = vi.fn();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true }), emit = vi.fn();
     controller.diagnostics = { emit };
     try {
       await controller.primeOutput(); await controller.startCapture();
@@ -700,7 +729,7 @@ describe("buffered audio output", () => {
   });
   it.each([0, 250, 299])("does not transmit the tail of speech starting %s ms into microphone release", async startMs => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -733,7 +762,7 @@ describe("buffered audio output", () => {
   });
   it("uses the learned ambient level when checking whether microphone release is quiet", async () => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       context.analysers[0]!.fill(.02);
@@ -747,7 +776,7 @@ describe("buffered audio output", () => {
   });
   it("can adapt to a changed quiet background during release instead of waiting forever", async () => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -760,7 +789,7 @@ describe("buffered audio output", () => {
   });
   it.each(["playback", "suspend", "stop", "dispose"])("keeps release polling safe across %s while waiting for speech to end", async boundary => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -787,7 +816,7 @@ describe("buffered audio output", () => {
   });
   it("closes microphone and analysis before permitting PCM, ignores speech, then restores capture after the echo tail", async () => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -826,7 +855,7 @@ describe("buffered audio output", () => {
   });
   it("waits for the full source-idle edge before granting playback, even with delayed sampling", async () => {
     vi.useFakeTimers(); vi.setSystemTime(0);
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -865,7 +894,7 @@ describe("buffered audio output", () => {
   });
   it.each([0, 1])("rechecks a resumed voice before permitting PCM with %s sampled onset frames", async frames => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -888,7 +917,7 @@ describe("buffered audio output", () => {
   });
   it("reports resumed playback during the echo tail without reopening the microphone", async () => {
     vi.useFakeTimers();
-    const { controller, nodes } = setup();
+    const { controller, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -908,7 +937,7 @@ describe("buffered audio output", () => {
   });
   it.each(["active", "echo-tail"])("waits for cancellation confirmation and the echo tail before reopening after %s playback", async phase => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -937,7 +966,7 @@ describe("buffered audio output", () => {
   });
   it.each(["suspend", "stop", "replace", "dispose"])("never lets an old playback timer reopen capture after %s", async boundary => {
     vi.useFakeTimers();
-    const { controller, nodes } = setup();
+    const { controller, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -960,7 +989,7 @@ describe("buffered audio output", () => {
   });
   it("cancels reopening when another output chunk starts during the echo tail", async () => {
     vi.useFakeTimers();
-    const { controller, nodes } = setup();
+    const { controller, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -977,7 +1006,7 @@ describe("buffered audio output", () => {
   });
   it.each(["request", "generation"])("ignores a stale release from an earlier %s", async staleKind => {
     vi.useFakeTimers();
-    const { controller, context, nodes } = setup();
+    const { controller, context, nodes } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);
@@ -997,7 +1026,7 @@ describe("buffered audio output", () => {
     } finally { controller.dispose(); vi.useRealTimers(); }
   });
   it("never permits queued PCM when closing the microphone fails", async () => {
-    const { controller, nodes, element } = setup();
+    const { controller, nodes, element } = setup({ blockInputDuringPlayback: true });
     try {
       await controller.primeOutput(); await controller.startCapture();
       controller.attachRemoteStream(fakeStream(new FakeAudioTrack())); controller.setOutputAudible(true);

@@ -19,6 +19,7 @@ import {
 } from "../live/LiveEvents";
 import {
   buildAuthoritativeContext,
+  buildFirstSteering,
   buildInterpreterInstructions,
   buildSteering,
   buildUnfinishedTurnWarning,
@@ -825,7 +826,7 @@ describe("SessionController", () => {
     });
     expect(live.appendInstructions).toHaveBeenNthCalledWith(
       2,
-      buildSteering({ A: "en", B: "es" }),
+      buildFirstSteering({ A: "en", B: "es" }),
       {
         kind: "first_steering",
         sessionState: "bootstrap",
@@ -837,7 +838,7 @@ describe("SessionController", () => {
     expect(live.callOrder.filter(call => call.startsWith("thinking:") || call.startsWith("instructions:"))).toEqual([
       `thinking:${buildAuthoritativeContext("We are ordering lunch.")}`,
       `instructions:${buildInterpreterInstructions({ A: "en", B: "es" })}`,
-      `instructions:${buildSteering({ A: "en", B: "es" })}`,
+      `instructions:${buildFirstSteering({ A: "en", B: "es" })}`,
     ]);
     expect(audio.setOutputAudible).toHaveBeenLastCalledWith(true);
     expect(controller.session.state).toBe("listening");
@@ -855,7 +856,7 @@ describe("SessionController", () => {
     expect(live.appendThinking).not.toHaveBeenCalled();
     expect(live.appendInstructions).toHaveBeenNthCalledWith(
       2,
-      buildSteering({ A: "en", B: "es" }),
+      buildFirstSteering({ A: "en", B: "es" }),
       {
         kind: "first_steering",
         sessionState: "bootstrap",
@@ -2148,7 +2149,7 @@ describe("SessionController turn engine", () => {
 
     expect(controller.session.participantB.language).toBe("es");
     expect(live.appendInstructions).toHaveBeenLastCalledWith(
-      buildSteering({ A: "en", B: "es" }), expect.anything(),
+      buildFirstSteering({ A: "en", B: "es" }), expect.anything(),
     );
   });
 
@@ -5243,8 +5244,8 @@ describe("open-input interpretation", () => {
   });
 });
 
-describe("buffered playback microphone isolation", () => {
-  it("reports input unavailable during playback and its tail, preserves late source text, and still accepts generated output", async () => {
+describe("buffered playback with an open microphone", () => {
+  it("accepts a spoken continuation and generated output during playback without a release delay", async () => {
     vi.useFakeTimers();
     vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
@@ -5270,27 +5271,21 @@ describe("buffered playback microphone isolation", () => {
       live.emit({ type: "session.input_transcript.delta", delta: "Подскажите, где находится вокзал?" });
       emitVoice(audio, false);
       expect(controller.inputReady).toBe(true);
-      const changed = vi.fn(); const unsubscribe = controller.subscribe(changed);
       const generation = node.port.postMessage.mock.calls.filter(([m]) => m.generation !== undefined).at(-1)![0].generation;
       node.port.onmessage!({ data: { type: "playback", value: true, requestId: 1, generation } } as MessageEvent);
-      expect(track.enabled).toBe(false); expect(controller.inputReady).toBe(false);
-      expect(controller.playbackInputState).toBe("playing");
-      expect(changed).toHaveBeenCalled();
+      expect(node.port.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ type: "playback", value: true }));
+      expect(track.enabled).toBe(true); expect(controller.inputReady).toBe(true);
+      expect(controller.playbackInputState).toBe("idle");
       emitVoice(audio, true);
-      expect(controller.session.activeTurn?.sourceIdleAtMs).toBeDefined();
-      // Transcripts of audio sent before closure can arrive late and must not be dropped.
+      expect(controller.session.activeTurn?.sourceIdleAtMs).toBeUndefined();
       live.emit({ type: "session.input_transcript.delta", delta: " Я хочу туда дойти пешком." });
+      emitVoice(audio, false);
       live.emit({ type: "session.output_transcript.delta", delta: "Where is the train station?" });
       expect(controller.captionBlocks.some(block => block.text.includes("пешком"))).toBe(true);
       expect(controller.captionBlocks.some(block => block.text.includes("train station"))).toBe(true);
       node.port.onmessage!({ data: { type: "playback", value: false, requestId: 1, generation } } as MessageEvent);
-      expect(controller.playbackInputState).toBe("tail");
-      await vi.advanceTimersByTimeAsync(runtime.playbackEchoTailMs - 1);
-      expect(controller.inputReady).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
       expect(track.enabled).toBe(true); expect(controller.inputReady).toBe(true);
       expect(controller.playbackInputState).toBe("idle");
-      unsubscribe();
     } finally { await controller.endConversation(); audio.dispose(); }
   });
 });
