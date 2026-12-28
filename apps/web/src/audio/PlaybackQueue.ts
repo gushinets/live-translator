@@ -11,8 +11,8 @@ export class PlaybackQueue {
   private readonly captionTurns = new Set<string>();
   private inputTurnId: string | undefined;
   private inputSpan = 0;
-  private lastIncomingSpan: number | undefined;
-  private incomingQuiet = 0;
+  private captionState: "pending" | "possiblyLate" | "carried" | undefined;
+  private incomingQuiet: number | undefined;
   private playedTurnId: string | undefined;
   private playing = false;
   private playedQuiet = 0;
@@ -41,7 +41,9 @@ export class PlaybackQueue {
   private quiet = 0;
   private audible = false;
   private enabled = false;
-  private playbackAllowed = true;
+  private playbackAllowed: boolean | undefined;
+  private playbackSpan: number | undefined;
+  private holdNextSpan = false;
   private speaking = false;
   private failed = false;
 
@@ -57,10 +59,18 @@ export class PlaybackQueue {
   }
 
   get pending(): boolean { return this.count > 0; }
+  private get sourceQuiet(): boolean { return !this.speaking && this.quiet >= this.sampleRate * .3; }
   get readyForPlayback(): boolean {
-    return this.audible && !this.failed && this.pending && !this.speaking && this.quiet >= this.sampleRate * .3;
+    return this.audible && !this.failed && this.pending && this.sourceQuiet;
   }
-  setPlaybackAllowed(allowed: boolean): void { this.playbackAllowed = allowed; }
+  get waitingForNextGrant(): boolean {
+    return this.holdNextSpan && this.playbackSpan !== (this.owners[0]?.span ?? this.inputSpan);
+  }
+  setPlaybackAllowed(allowed: boolean): void {
+    this.playbackAllowed = allowed;
+    this.playbackSpan = this.owners[0]?.span;
+    this.holdNextSpan = false;
+  }
   setTurn(turnId: string | undefined): void {
     if (turnId !== undefined) {
       // Caption continuations and historical corrections never claim another PCM span.
@@ -79,14 +89,23 @@ export class PlaybackQueue {
       return;
     }
     if (this.inputTurnId !== turnId) {
-      this.inputSpan++;
+      // A late first label changes ownership only for future samples, not the
+      // playback grant for continuous audio. A known owner change is a boundary.
+      if (this.inputTurnId !== undefined && this.captionState !== "carried") this.inputSpan++;
+      // A caption on unlabelled PCM can be its late label or the next owner.
+      this.captionState = turnId === undefined ? undefined :
+        this.inputTurnId === undefined && this.incomingQuiet !== undefined ? "possiblyLate" : "pending";
       this.inputTurnId = turnId;
     }
   }
   setEnabled(enabled: boolean): void { this.enabled = enabled; }
   setSpeaking(speaking: boolean): void {
     this.speaking = speaking;
-    if (speaking) this.quiet = 0;
+    if (speaking) {
+      this.quiet = 0;
+      // Finish the current phrase, even if a separate one is already queued behind it.
+      if (this.enabled && this.playbackAllowed) this.holdNextSpan = true;
+    }
   }
   setAudible(audible: boolean): void {
     this.audible = audible;
@@ -98,8 +117,11 @@ export class PlaybackQueue {
     this.captionTurns.clear();
     this.inputTurnId = this.playedTurnId = undefined;
     this.playing = false;
-    this.playedQuiet = this.incomingQuiet = this.inputSpan = 0;
-    this.lastIncomingSpan = undefined;
+    this.holdNextSpan = false;
+    this.playbackSpan = undefined;
+    this.playedQuiet = this.inputSpan = 0;
+    this.incomingQuiet = undefined;
+    this.captionState = undefined;
     this.energy = this.energySum = this.differenceEnergy = this.previousSample = this.energySamples = 0;
     this.noiseFloor = VAM_WARMUP_RMS_MAX;
     this.quietSpeech = this.broadbandPrefix = false;
@@ -114,11 +136,11 @@ export class PlaybackQueue {
       const value = input?.[i] ?? 0;
       const voiced = this.observeEnergy(value);
       if (this.prerollHold > 0) this.prerollHold--;
-      this.observeIncoming(voiced);
-      const held = this.enabled && (!this.playbackAllowed || this.speaking || this.quiet < this.sampleRate * .3);
+      const held = this.enabled && (!(this.playbackAllowed ?? this.sourceQuiet) || this.waitingForNextGrant);
       if (!this.speaking) this.quiet++;
       if (!this.enabled && this.count === 0) {
         // Default streaming path: no noise gate or added delay.
+        this.observeIncoming(voiced);
         output[i] = value;
         this.observePlayed(value, this.inputTurnId);
         this.prerollCount = this.prerollHold = this.tail = 0;
@@ -147,6 +169,8 @@ export class PlaybackQueue {
         if (this.broadbandPrefix) this.prerollHold = this.tailSamples;
         this.prerollCount = Math.min(this.prerollCount + 1, this.prerollHold > 0 ? this.preroll.length : this.prerollSamples);
       }
+      // Keep the final captured tail sample in its original span.
+      this.observeIncoming(voiced);
       if (!held && !dequeued && this.count > 0) {
         output[i] = this.shift();
         dequeued = true;
@@ -213,14 +237,19 @@ export class PlaybackQueue {
   private observeIncoming(voiced: boolean): void {
     if (voiced) {
       this.incomingQuiet = 0;
-      this.lastIncomingSpan = this.inputSpan;
-    } else if (this.lastIncomingSpan !== undefined &&
-        ++this.incomingQuiet === this.tailSamples &&
-        this.lastIncomingSpan === this.inputSpan) {
+      if (this.captionState !== "carried") this.captionState = undefined;
+    } else if (this.incomingQuiet !== undefined && ++this.incomingQuiet === this.tailSamples) {
       // The captured tail ends here; played-idle timing must not join the next phrase to this owner.
       // ponytail: raw gaps shorter than the capture tail need provider turn IDs for exact ownership.
       this.inputSpan++;
-      this.inputTurnId = undefined;
+      this.incomingQuiet = undefined;
+      // Keep caption-first ownership, but a label carried across an unlabelled
+      // tail cannot prove a second boundary inside the next continuous phrase.
+      if (this.captionState === "possiblyLate") this.captionState = "carried";
+      else if (this.captionState !== "pending") {
+        this.inputTurnId = undefined;
+        this.captionState = undefined;
+      }
     }
   }
 
@@ -229,6 +258,7 @@ export class PlaybackQueue {
     this.read = (this.read + 1) % this.samples.length;
     this.count--;
     const owner = this.owners[0]!;
+    this.playbackSpan = owner.span;
     if (--owner.count === 0) this.owners.shift();
     this.observePlayed(value, owner.turnId);
     return value;
@@ -257,7 +287,7 @@ export class PlaybackQueue {
     this.samples[(this.read + this.count) % this.samples.length] = value;
     this.count++;
     const owner = this.owners.at(-1);
-    if (owner && owner.span === this.inputSpan) owner.count++;
+    if (owner && owner.span === this.inputSpan && owner.turnId === this.inputTurnId) owner.count++;
     else this.owners.push({ turnId: this.inputTurnId, count: 1, span: this.inputSpan });
   }
 }

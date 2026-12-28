@@ -40,17 +40,16 @@ class BufferedPlaybackProcessor extends AudioWorkletProcessor {
         this.queue.setEnabled(data.value);
         this.resetPermission();
       }
-      if (data.type === "speaking" && !this.permitted) this.queue.setSpeaking(data.value);
+      if (data.type === "speaking") this.queue.setSpeaking(data.value);
       if (data.type === "audible") {
         this.audible = data.value;
         this.queue.setAudible(data.value);
         if (!data.value) this.resetPermission();
       }
       if (data.type === "clear") { this.queue.clear(); this.resetPermission(); }
-      if (data.type === "playback" && this.requested && data.requestId === this.requestId && data.generation === this.generation) {
+      if (data.type === "playback" && this.requested && !this.permitted && data.requestId === this.requestId && data.generation === this.generation) {
         this.permitted = data.value && this.enabled && this.audible;
-        if (this.permitted) this.queue.setSpeaking(false);
-        else this.requested = false;
+        if (!this.permitted) this.requested = false;
         this.queue.setPlaybackAllowed(this.permitted || !this.enabled);
       }
       this.reportPending();
@@ -92,11 +91,11 @@ class BufferedPlaybackProcessor extends AudioWorkletProcessor {
     if (this.enabled && !this.requested && this.queue.readyForPlayback) {
       this.requested = true;
       this.requestId++;
-      // PCM remains held until the main thread has closed microphone capture.
+      // The main thread rechecks microphone activity before authorizing playback.
       this.port.postMessage({ type: "playback", value: true, requestId: this.requestId, generation: this.generation });
     }
     // The last dequeue can empty pending while this render block still contains PCM.
-    if (this.permitted && !this.queue.pending && !output.some(value => value !== 0)) this.resetPermission();
+    if (this.permitted && (!this.queue.pending || this.queue.waitingForNextGrant) && !output.some(value => value !== 0)) this.resetPermission();
     return true;
   }
 }

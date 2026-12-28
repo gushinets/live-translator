@@ -23,7 +23,88 @@ function send(processor: Processor, type: string, value = true) {
 }
 
 describe("buffered playback processor lifetime", () => {
-  it("waits for microphone closure, ignores speech during playback, and reauthorizes after draining", () => {
+  it.each(["none", "labelled", "unlabelled"])("drains continuous PCM and holds the next known owner during speech, caption in %s tail", priorTail => {
+    const processor = new ProcessorClass();
+    const turn = (turnId: string) => processor.port.onmessage!({ data: { type: "turn", turnId } } as MessageEvent);
+    const played: number[] = [];
+    const render = (ms: number, value = 0) => {
+      const output = new Float32Array(ms);
+      processor.process([[new Float32Array(ms).fill(value)]], [[output]]);
+      played.push(...output.filter(sample => sample !== 0));
+    };
+    send(processor, "audible"); send(processor, "enabled"); turn("A");
+    render(300, .5); send(processor, "playback");
+    if (priorTail === "labelled") { render(96); turn("B"); } // A was labelled, so B is a known new owner.
+    render(1000); render(128);
+    if (priorTail === "unlabelled") {
+      // The short phrase ended before its first caption. Its label could also
+      // belong to the next phrase, so it cannot establish a mid-phrase cut.
+      render(100, .5); send(processor, "playback"); render(300, .5);
+      render(96); turn("short"); render(1100); render(128);
+    }
+    played.length = 0;
+    render(100, .25); send(processor, "playback"); render(200, .25);
+    send(processor, "speaking");
+    turn("B"); // Delayed first caption or a continuation of an already known B.
+    render(700, .25);
+    turn("C"); render(100, .75); render(128); render(128);
+    expect(played).toEqual(new Array(1000).fill(.25));
+    send(processor, "speaking", false); render(300); send(processor, "playback"); render(500);
+    expect(played.slice(1000)).toEqual(new Array(100).fill(.75));
+  });
+
+  it.each(["caption", "pause", "no overlap"])("keeps a queued second phrase behind a correction (%s)", boundary => {
+    const processor = new ProcessorClass();
+    const turn = (turnId: string) => processor.port.onmessage!({ data: { type: "turn", turnId } } as MessageEvent);
+    const requests = () => processor.port.postMessage.mock.calls.filter(([m]) => m.type === "playback" && m.value);
+    const played: number[] = [];
+    const render = (samples: number | Float32Array) => {
+      const input = typeof samples === "number" ? new Float32Array(samples) : samples;
+      const output = new Float32Array(input.length);
+      processor.process([[input]], [[output]]);
+      played.push(...output);
+    };
+    const first = Float32Array.from({ length: 817 }, (_, i) => .2 + i / 2000);
+    const second = Float32Array.from({ length: 97 }, (_, i) => .7 + i / 1000);
+    send(processor, "audible"); send(processor, "enabled"); turn("A");
+    render(first.subarray(0, 400));
+    const original = requests()[0]![0];
+    expect(played.every(sample => sample === 0)).toBe(true);
+    played.length = 0;
+    send(processor, "playback");
+    render(first.subarray(400, 528));
+    if (boundary !== "no overlap") send(processor, "speaking");
+    render(first.subarray(528)); // More of the already playing phrase.
+    const expected = [...first];
+    if (boundary === "pause") {
+      const tail = new Float32Array(250);
+      tail[249] = .000001;
+      render(tail);
+      expected.push(...tail);
+    } else turn("B");
+    render(second); // The first phrase is still backlogged.
+    if (boundary === "caption") processor.port.onmessage!({ data: original } as MessageEvent); // Duplicate ACK.
+    for (let i = 0; i < 10; i++) render(128);
+    expect(requests()).toHaveLength(1);
+    if (boundary !== "no overlap") {
+      expect(played.slice(0, expected.length)).toEqual(expected);
+      expect(played.slice(expected.length).every(sample => sample === 0)).toBe(true);
+      send(processor, "speaking", false);
+      render(299);
+      expect(requests()).toHaveLength(1);
+      render(1);
+      expect(requests()).toHaveLength(2);
+      processor.port.onmessage!({ data: original } as MessageEvent);
+      render(128);
+      expect(played.slice(expected.length).every(sample => sample === 0)).toBe(true);
+      expected.length = played.length = 0;
+      send(processor, "playback");
+      for (let i = 0; i < 5; i++) render(128);
+    }
+    expect(played.slice(0, expected.length + second.length)).toEqual([...expected, ...second]);
+    expect(played.slice(expected.length + second.length).every(sample => sample === 0)).toBe(true);
+  });
+  it("drains approved playback through speech and reauthorizes only after the next quiet interval", () => {
     const processor = new ProcessorClass();
     send(processor, "audible"); send(processor, "enabled"); send(processor, "speaking");
     const received = new Float32Array(400).fill(.5);
@@ -37,13 +118,17 @@ describe("buffered playback processor lifetime", () => {
     expect(processor.port.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "playback", value: true }));
     expect(processor.port.postMessage.mock.calls.filter(([message]) => message.type === "playback")).toHaveLength(1);
     send(processor, "playback");
-    send(processor, "speaking"); // Even a delayed source sample must not interrupt started playback.
+    send(processor, "speaking");
     const played: number[] = [];
     for (let i = 0; i < 12; i++) { processor.process([[]], [[output]]); played.push(...output.filter(x => x !== 0)); }
     expect(played).toEqual([...received]);
     expect(processor.port.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "playback", value: false }));
     processor.process([[new Float32Array(100).fill(.7)]], [[output]]);
     expect(output.every(x => x === 0)).toBe(true);
+    expect(processor.port.postMessage.mock.calls.filter(([m]) => m.type === "playback" && m.value)).toHaveLength(1);
+    send(processor, "speaking", false);
+    for (let i = 0; i < 3; i++) processor.process([[]], [[output]]);
+    expect(processor.port.postMessage.mock.calls.filter(([m]) => m.type === "playback" && m.value)).toHaveLength(2);
     send(processor, "playback");
     processor.process([[]], [[output]]);
     expect(output.some(x => x > .6)).toBe(true);

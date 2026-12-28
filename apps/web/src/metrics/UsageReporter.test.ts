@@ -23,6 +23,60 @@ it("binds immutable attempt identity, freezes app metrics and still sends a late
   expect(out.enqueue.mock.calls.at(-1)).toEqual(["old-id", "c", { schemaVersion: 1, providerClosed: { seconds: 46 }, clientMetadata: { clientBuildId: "development" } }]);
 });
 describe("per-provider application totals", () => {
+  it.each(["close", "reset", "routed"])("keeps adjacent metered intervals independent through %s", async boundary => {
+    let now = 0;
+    const out = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn(), noProvider: vi.fn() };
+    const reporter = new UsageReporter("id", "c", out, { now: () => now, automatic: false });
+    const pending = { ...ready, awaitingSpeaker: true, turnId: "A" };
+    reporter.observeProduct({ ...pending, sample: { active: true, atMs: 0 } });
+    reporter.observeProduct({ ...pending, atMs: 50, sample: { active: false, atMs: 50 } });
+    for (now = 100; now <= 200; now += 50) {
+      reporter.observeProduct({ ...pending, awaitingEarlierSpeaker: true, atMs: now, sample: { active: now < 200, atMs: now } });
+    }
+    reporter.observeProduct({ ...pending, awaitingEarlierSpeaker: true, atMs: now, completedTurnId: "A" });
+    if (boundary !== "close") {
+      if (boundary === "reset") reporter.observeProduct({ ...ready, atMs: now, resetSpeech: true });
+      reporter.observeProduct({ ...pending, atMs: now });
+      reporter.observeProduct({ ...pending, atMs: now });
+      reporter.observeProduct({ ...ready, atMs: now, turnId: "B" });
+    }
+    reporter.observeUsage({ kind: "provider_closed", seconds: 1 });
+    await reporter.idle();
+    expect(out.enqueue.mock.calls.at(-1)![2].app).toMatchObject({
+      acceptedSourceSpeechMs: 150, completedSourceSpeechMs: boundary === "routed" ? 50 : 0,
+      speechMeasurementStatus: boundary === "close" ? "partial" : "complete", appMetricsFinalized: true,
+    });
+  });
+
+  it("finalizes an unrouted interval as accepted-only if the provider closes before ASR", async () => {
+    let now = 0;
+    const out = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn(), noProvider: vi.fn() };
+    const reporter = new UsageReporter("id", "c", out, { now: () => now, automatic: false });
+    reporter.observeProduct({ ...ready, turnId: "A", awaitingSpeaker: true, sample: { active: true, atMs: 0 } });
+    now = 50;
+    reporter.observeUsage({ kind: "provider_closed", seconds: 1 });
+    await reporter.idle();
+    expect(out.enqueue.mock.calls.at(-1)![2]).toMatchObject({
+      providerClosed: { seconds: 1 },
+      app: { acceptedSourceSpeechMs: 50, completedSourceSpeechMs: 0, speechMeasurementStatus: "partial", appMetricsFinalized: true },
+    });
+  });
+  it.each([false, true])("keeps a pending handoff through a metering gap until routing or reset, reset=%s", async resetSpeech => {
+    const out = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn(), noProvider: vi.fn() };
+    const r = new UsageReporter("id", "c", out, { now: () => 0, automatic: false, initial: ready });
+    const resumed = { ...ready, turnId: "A", awaitingSpeaker: true };
+    r.observeProduct({ ...resumed, sample: { active: true, atMs: 0 } });
+    r.observeProduct({ ...resumed, atMs: 50, speechEligible: false, resetSpeech });
+    r.observeProduct({ ...ready, atMs: 500, turnId: "B", completedTurnId: "B" });
+    r.observeUsage({ kind: "checkpoint", seconds: 1 }); await r.idle();
+    expect(out.enqueue.mock.calls.at(-1)![2].app).toMatchObject({
+      acceptedSourceSpeechMs: 50, completedSourceSpeechMs: resetSpeech ? 0 : 50, speechMeasurementStatus: "complete",
+    });
+    // Completing the old turn must not claim any unresolved speech from before a reset.
+    r.observeProduct({ ...ready, atMs: 550, completedTurnId: "A" });
+    r.observeUsage({ kind: "checkpoint", seconds: 2 }); await r.idle();
+    expect(out.enqueue.mock.calls.at(-1)![2].app.completedSourceSpeechMs).toBe(resetSpeech ? 0 : 50);
+  });
   it("counts source speech before tail grace and only the completed logical-turn subset", async () => {
     let now = 0;
     const out = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn().mockResolvedValue(undefined), noProvider: vi.fn() };

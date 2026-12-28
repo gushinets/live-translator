@@ -148,6 +148,7 @@ export class AudioController {
     if (!this.inputBlocked) return this.inputRepeatNeeded ? "repeat" : "idle";
     return this.playbackReleaseTimer === null ? "playing" : this.inputRepeatNeeded ? "waiting" : "tail";
   }
+  get bufferedPlaybackEnabled(): boolean { return this.nonInterrupting && this.playbackNode !== null; }
   get hasPendingPlayback(): boolean { return this.queuedPlayback; }
   get rawPlaybackActive(): boolean | undefined {
     return this.remoteAnalyser === null ? undefined : this.rawPlaybackDetector.active;

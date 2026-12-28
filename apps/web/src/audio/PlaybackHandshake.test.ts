@@ -65,7 +65,7 @@ class Harness {
   get node() { return this.nodes.at(-1)!; }
   get analysis() { return this.sources[0]!.getAudioTracks()[0]!; }
 
-  constructor() {
+  constructor({ blockInputDuringPlayback = true } = {}) {
     vi.spyOn(window, "setTimeout").mockImplementation(((run: () => void, delay = 0) => {
       const id = ++this.nextTimer;
       this.timers.set(id, { due: this.now + delay, run });
@@ -85,7 +85,7 @@ class Harness {
     };
     Object.defineProperty(context, "currentTime", { get: () => this.audioTime });
     this.controller = new AudioController({
-      blockInputDuringPlayback: true,
+      blockInputDuringPlayback,
       createAudioContext: () => context as unknown as AudioContext,
       getUserMedia: async () => stream(this.capture), nowMs: () => this.now,
       createPlaybackNode: () => {
@@ -211,6 +211,33 @@ beforeEach(async () => {
 afterEach(() => { harness.dispose(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("physical playback permission with independent render/main queues", () => {
+  it("drains approved PCM but waits for a correction and the full quiet hold before the next request", async () => {
+    harness.dispose();
+    harness = new Harness({ blockInputDuringPlayback: false });
+    await harness.start();
+    harness.render(400, .5);
+    expect(harness.audiblePlayed.length).toBeGreaterThan(0);
+    harness.sampleMic(.1, 150);
+    expect(harness.trace.some(row => row.event === "worklet speaking:true")).toBe(true);
+    harness.until(() => harness.trace.some(row => row.event === "main playback:false"));
+    expect(harness.audiblePlayed).toHaveLength(SAMPLE_RATE * .4);
+    expect(harness.capture.enabled).toBe(true);
+
+    harness.render(40, .7);
+    harness.sampleMic(0, 750);
+    expect(harness.trace.at(-1)?.event).toBe("worklet speaking:false");
+    const idleAt = harness.now;
+    harness.render(290);
+    expect(harness.trace.filter(row => row.event === "main playback:true")).toHaveLength(1);
+    expect(harness.audiblePlayed).toHaveLength(SAMPLE_RATE * .4);
+    harness.until(() => harness.trace.filter(row => row.event === "main playback:true").length === 2);
+    expect(harness.now - idleAt).toBeGreaterThanOrEqual(300);
+    expect(harness.now - idleAt).toBeLessThan(300 + FRAME_MS);
+    harness.until(() => !harness.controller.hasPendingPlayback);
+    expect(harness.audiblePlayed.filter(sample => sample > .6)).toHaveLength(SAMPLE_RATE * .04);
+    expect(harness.capture.enabled).toBe(true);
+  });
+
   it("reopens about 550 ms after the last nonzero block without the logical 700 ms grace", () => {
     harness.firstPlayback();
     harness.until(() => harness.capture.enabled);

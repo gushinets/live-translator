@@ -7,8 +7,38 @@ export class SourceSpeechMetrics {
   private partial = false;
   private accepted = 0;
   private completed = 0;
+  private resumed: { turnId: string; ms: number; earlierMs?: number } | undefined;
   private readonly turns = new Map<string, number>();
   private readonly completedTurns = new Set<string>();
+  // VAD can resume a playing turn before ASR identifies a correction or a reply.
+  // Count accepted time immediately, but wait for routing before assigning it.
+  observeTurn(turnId: string | undefined, awaitingSpeaker: boolean, awaitingEarlierSpeaker = false): void {
+    const pending = this.resumed;
+    if (pending && awaitingEarlierSpeaker && pending.earlierMs === undefined) {
+      // Only the two adjacent bursts can still receive independent routing.
+      pending.earlierMs = pending.ms;
+      pending.ms = 0;
+    } else if (pending?.earlierMs !== undefined && !awaitingEarlierSpeaker) {
+      // Closing both intervals without a separate earlier route leaves the older one unassigned.
+      this.assign(awaitingSpeaker ? turnId : undefined, pending.earlierMs);
+      pending.earlierMs = undefined;
+    }
+    if (awaitingSpeaker) {
+      // The playing turn can settle before the next speaker's transcript arrives.
+      if (turnId) this.resumed ??= { turnId, ms: 0 };
+    } else if (this.resumed) {
+      // The original audio may have completed while a possible reply awaited ASR.
+      // Only this interval was withheld from that earlier completion.
+      this.assign(turnId, this.resumed.ms);
+      if (this.previous?.turnId === this.resumed.turnId) this.previous.turnId = turnId;
+      this.resumed = undefined;
+    }
+  }
+  private assign(turnId: string | undefined, ms: number): void {
+    if (turnId && this.completedTurns.has(turnId)) this.completed += ms;
+    else if (turnId) this.turns.set(turnId, (this.turns.get(turnId) ?? 0) + ms);
+    else if (ms > 0) this.partial = true;
+  }
   private advance(at: number): void {
     const prev = this.previous;
     if (!prev || !prev.eligible) return;
@@ -16,7 +46,8 @@ export class SourceSpeechMetrics {
     if (!Number.isFinite(delta) || delta < 0 || delta > 2 * VAM_SAMPLE_INTERVAL_MS) { this.partial = true; return; }
     if (prev.active) {
       this.accepted += delta;
-      if (prev.turnId) this.turns.set(prev.turnId, (this.turns.get(prev.turnId) ?? 0) + delta);
+      if (this.resumed && this.resumed.turnId === prev.turnId) this.resumed.ms += delta;
+      else if (prev.turnId) this.turns.set(prev.turnId, (this.turns.get(prev.turnId) ?? 0) + delta);
       else this.partial = true; // Speech observed but not attributable to a logical turn.
     }
   }
@@ -30,7 +61,11 @@ export class SourceSpeechMetrics {
   transition(eligible: boolean, atMs: number): void {
     if (!eligible) { this.advance(atMs); this.previous = undefined; }
   }
-  reset(atMs: number): void { this.transition(false, atMs); }
+  reset(atMs: number): void {
+    this.transition(false, atMs);
+    // A metering reset closes the sample interval without identifying its speaker.
+    this.resumed = undefined;
+  }
   markPartial(): void { this.partial = true; }
   complete(turnId: string): void {
     if (this.completedTurns.has(turnId)) return;
