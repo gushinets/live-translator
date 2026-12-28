@@ -1,2 +1,6 @@
 packages:
   - apps/*
+
+overrides:
+  # Workbox 7.4.1 requires glob 11, which has no fix for CVE-2026-118773.
+  'workbox-build@7.4.1>glob': ^14.0.2
