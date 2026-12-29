@@ -44,7 +44,7 @@ describe("per-provider application totals", () => {
     await reporter.idle();
     expect(out.enqueue.mock.calls.at(-1)![2].app).toMatchObject({
       acceptedSourceSpeechMs: 150, completedSourceSpeechMs: boundary === "routed" ? 50 : 0,
-      speechMeasurementStatus: boundary === "close" ? "partial" : "complete", appMetricsFinalized: true,
+      speechMeasurementStatus: boundary === "routed" ? "complete" : "partial", appMetricsFinalized: true,
     });
   });
 
@@ -70,7 +70,8 @@ describe("per-provider application totals", () => {
     r.observeProduct({ ...ready, atMs: 500, turnId: "B", completedTurnId: "B" });
     r.observeUsage({ kind: "checkpoint", seconds: 1 }); await r.idle();
     expect(out.enqueue.mock.calls.at(-1)![2].app).toMatchObject({
-      acceptedSourceSpeechMs: 50, completedSourceSpeechMs: resetSpeech ? 0 : 50, speechMeasurementStatus: "complete",
+      acceptedSourceSpeechMs: 50, completedSourceSpeechMs: resetSpeech ? 0 : 50,
+      speechMeasurementStatus: resetSpeech ? "partial" : "complete",
     });
     // Completing the old turn must not claim any unresolved speech from before a reset.
     r.observeProduct({ ...ready, atMs: 550, completedTurnId: "A" });

@@ -27,6 +27,18 @@ describe("vam-pre-tail-v1", () => {
     m.sample({ active: false, atMs: 0 }, true); m.sample({ active: false, atMs: 50 }, true);
     expect(m.snapshot()).toMatchObject({ acceptedSourceSpeechMs: 0, completedSourceSpeechMs: 0, speechMeasurementStatus: "complete" });
   });
+  it.each([0, 50])("resets before a second interval accrues time, with %s ms awaiting an earlier speaker", ms => {
+    const m = new SourceSpeechMetrics();
+    m.observeTurn("A", true);
+    speech(m, 0, ms, "A");
+    m.observeTurn("A", true, true);
+    m.reset(ms);
+    m.complete("A");
+    expect(m.snapshot()).toEqual({
+      acceptedSourceSpeechMs: ms, completedSourceSpeechMs: 0,
+      speechMeasurementStatus: ms ? "partial" : "complete",
+    });
+  });
 });
 
 it("does not reintegrate a previously measured interval after a backwards timestamp", () => {

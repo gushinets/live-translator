@@ -87,9 +87,8 @@ export class SourceSpeechMetrics {
   }
   reset(atMs: number): void {
     this.transition(false, atMs);
-    this.settleRoute();
-    // A metering reset closes the sample interval without identifying its speaker.
-    this.resumed = undefined;
+    // As on close, any measured time still awaiting a speaker remains accepted-only.
+    this.observeTurn(undefined, false);
   }
   markPartial(): void { this.partial = true; }
   complete(turnId: string): void {
