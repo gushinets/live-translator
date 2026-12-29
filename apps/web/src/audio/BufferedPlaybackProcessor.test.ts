@@ -23,6 +23,130 @@ function send(processor: Processor, type: string, value = true) {
 }
 
 describe("buffered playback processor lifetime", () => {
+  it("holds the first word when speech resumes during a fresh grant's silent preroll", () => {
+    vi.stubGlobal("sampleRate", 48000);
+    const processor = new ProcessorClass();
+    const requests = () => processor.port.postMessage.mock.calls.filter(([m]) => m.type === "playback" && m.value);
+    const render = (input: Float32Array) => {
+      const output = new Float32Array(input.length);
+      for (let i = 0; i < input.length; i += 128) processor.process([[input.subarray(i, i + 128)]], [[output.subarray(i, i + 128)]]);
+      return output;
+    };
+    let seed = 29;
+    const noise = Float32Array.from({ length: 48000 }, () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed / 0x100000000 - .5) * .006;
+    });
+    send(processor, "enabled"); send(processor, "audible");
+    render(noise);
+    const word = new Float32Array(225 * 128).fill(.5);
+    render(word.subarray(0, 128));
+    expect(requests()).toHaveLength(1);
+    send(processor, "playback");
+    // About 150 ms of the retained 250 ms of decoder noise have played.
+    expect(render(word.subarray(128, 57 * 128)).includes(.5)).toBe(false);
+    send(processor, "speaking");
+    expect(render(word.subarray(57 * 128)).every(value => value === 0)).toBe(true);
+    send(processor, "speaking", false);
+    render(new Float32Array(112 * 128));
+    expect(requests()).toHaveLength(1);
+    render(new Float32Array(128));
+    expect(requests()).toHaveLength(2);
+    send(processor, "playback");
+    expect(render(new Float32Array(48000)).filter(value => value === .5)).toHaveLength(word.length);
+  });
+
+  it.each(["fricative", "after noise", "steady noise", "silence"])(
+    "keeps the next word intact when speech resumes in its broadband preroll (%s)", prefix => {
+      vi.stubGlobal("sampleRate", 48000);
+      const processor = new ProcessorClass();
+      const turn = (turnId: string) => processor.port.onmessage!({ data: { type: "turn", turnId } } as MessageEvent);
+      const requests = () => processor.port.postMessage.mock.calls.filter(([m]) => m.type === "playback" && m.value);
+      const render = (blocks: number | Float32Array) => {
+        const input = typeof blocks === "number" ? new Float32Array(blocks * 128) : blocks;
+        const output = new Float32Array(input.length);
+        for (let i = 0; i < input.length; i += 128) processor.process([[input.subarray(i, i + 128)]], [[output.subarray(i, i + 128)]]);
+        return output;
+      };
+      let seed = 29;
+      const noise = (blocks: number, amplitude: number) => Float32Array.from({ length: blocks * 128 }, () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return (seed / 0x100000000 - .5) * 2 * amplitude;
+      });
+      const started = prefix === "fricative" || prefix === "after noise";
+      const floor = prefix === "after noise" || prefix === "steady noise" ? .003 : 0;
+      send(processor, "audible"); send(processor, "enabled"); send(processor, "speaking");
+      turn("A"); render(new Float32Array(225 * 128).fill(.5));
+      render(floor ? noise(375, floor) : 188);
+      turn("B");
+      const onset = noise(75, started ? .008 : floor);
+      render(onset);
+      const vowel = new Float32Array(75 * 128).fill(.75);
+      render(vowel);
+      send(processor, "speaking", false); render(115); send(processor, "playback");
+      // 600 ms of A, a 250 ms tail and 150 ms of the 250 ms retained prefix.
+      const before = render(225 + (prefix === "silence" ? 100 : 150));
+      expect(before.includes(.75)).toBe(false);
+      send(processor, "speaking");
+      const during = render(300);
+      expect(requests()).toHaveLength(1);
+      if (started) {
+        const played = Float32Array.from([...before, ...during]);
+        const start = played.indexOf(onset[0]!);
+        expect(start).toBeLessThan(before.length);
+        expect(start + onset.length).toBeGreaterThan(before.length);
+        expect(onset.every((value, i) => played[start + i] === value)).toBe(true);
+        expect(vowel.every((value, i) => played[start + onset.length + i] === value)).toBe(true);
+      } else {
+        expect(during.every(value => value === 0)).toBe(true);
+        send(processor, "speaking", false); render(113);
+        expect(requests()).toHaveLength(2);
+        send(processor, "playback");
+        expect(render(300).filter(value => value === .75)).toHaveLength(vowel.length);
+      }
+    });
+
+  it.each([
+    { gap: 100, floor: 0, started: false },
+    { gap: 100, floor: .0002, started: false },
+    { gap: 114, floor: 0, started: true }, // Within the first 10 ms detector frame.
+    { gap: 125, floor: 0, started: true },
+  ])("holds the next phrase only through silent preroll, gap=$gap blocks floor=$floor", ({ gap, floor, started }) => {
+    vi.stubGlobal("sampleRate", 48000);
+    const processor = new ProcessorClass();
+    const turn = (turnId: string) => processor.port.onmessage!({ data: { type: "turn", turnId } } as MessageEvent);
+    const requests = () => processor.port.postMessage.mock.calls.filter(([m]) => m.type === "playback" && m.value);
+    const render = (blocks: number, input = new Float32Array(128)) => {
+      const output = new Float32Array(blocks * 128);
+      for (let i = 0; i < blocks; i++) processor.process([[input]], [[output.subarray(i * 128, (i + 1) * 128)]]);
+      return output;
+    };
+    const noise = new Float32Array(128).fill(floor);
+    const quiet = Float32Array.from({ length: 128 }, (_, i) => .004 * Math.cos(i * Math.PI / 64));
+    send(processor, "audible"); send(processor, "enabled"); send(processor, "speaking");
+    turn("A"); render(225, new Float32Array(128).fill(.5)); render(188, noise);
+    turn("B"); render(75, quiet); render(75, new Float32Array(128).fill(.75));
+    send(processor, "speaking", false); render(115); send(processor, "playback");
+    // A ends after 600 ms. Its 250 ms tail is followed by B's silent preroll.
+    const before = render(225 + gap);
+    expect(before.some(value => value > .6)).toBe(false);
+    expect(before.some(value => Math.abs(value) > .001 && Math.abs(value) < .01)).toBe(started);
+    send(processor, "speaking");
+    const during = render(300);
+    expect(during.filter(value => value === .75)).toHaveLength(started ? 75 * 128 : 0);
+    expect(requests()).toHaveLength(1);
+    if (!started) {
+      expect(during.every(value => value === 0)).toBe(true);
+      send(processor, "speaking", false); render(112);
+      expect(requests()).toHaveLength(1);
+      render(1); expect(requests()).toHaveLength(2);
+      send(processor, "playback");
+      const after = render(300);
+      expect(after.filter(value => value === .75)).toHaveLength(75 * 128);
+      expect(after.filter(value => value !== 0 && value !== noise[0] && Math.abs(value) < .01)).toHaveLength(75 * 128);
+    }
+  });
+
   it.each(["none", "labelled", "unlabelled"])("drains continuous PCM and holds the next known owner during speech, caption in %s tail", priorTail => {
     const processor = new ProcessorClass();
     const turn = (turnId: string) => processor.port.onmessage!({ data: { type: "turn", turnId } } as MessageEvent);

@@ -7,12 +7,24 @@ export class SourceSpeechMetrics {
   private partial = false;
   private accepted = 0;
   private completed = 0;
-  private resumed: { turnId: string; ms: number; earlierMs?: number } | undefined;
+  private resumed: { ms: number; earlierMs?: number } | undefined;
+  private routed: { turnId: string; ms: number; handoffId?: string } | undefined;
   private readonly turns = new Map<string, number>();
   private readonly completedTurns = new Set<string>();
   // VAD can resume a playing turn before ASR identifies a correction or a reply.
   // Count accepted time immediately, but wait for routing before assigning it.
   observeTurn(turnId: string | undefined, awaitingSpeaker: boolean, awaitingEarlierSpeaker = false): void {
+    if (this.routed) {
+      // Only a new activation for the same reply can confirm a handoff observed during silence.
+      if (this.routed.handoffId && this.routed.handoffId !== turnId) this.settleRoute();
+      else if (awaitingSpeaker || !turnId) this.settleRoute(awaitingSpeaker);
+      else if (turnId !== this.routed.turnId) {
+        // A handoff during the same raw activation cannot split its measured
+        // time. During silence the transcript may precede the next activation.
+        this.routed.handoffId = turnId;
+        if (this.previous?.active) this.settleRoute();
+      }
+    }
     const pending = this.resumed;
     if (pending && awaitingEarlierSpeaker && pending.earlierMs === undefined) {
       // Only the two adjacent bursts can still receive independent routing.
@@ -25,14 +37,22 @@ export class SourceSpeechMetrics {
     }
     if (awaitingSpeaker) {
       // The playing turn can settle before the next speaker's transcript arrives.
-      if (turnId) this.resumed ??= { turnId, ms: 0 };
+      if (turnId) this.resumed ??= { ms: 0 };
     } else if (this.resumed) {
       // The original audio may have completed while a possible reply awaited ASR.
       // Only this interval was withheld from that earlier completion.
-      this.assign(turnId, this.resumed.ms);
-      if (this.previous?.turnId === this.resumed.turnId) this.previous.turnId = turnId;
+      if (turnId && !this.completedTurns.has(turnId)) this.routed = { turnId, ms: this.resumed.ms };
+      else this.assign(turnId, this.resumed.ms);
+      if (this.previous) this.previous.turnId = turnId;
       this.resumed = undefined;
     }
+  }
+  private settleRoute(newActivation = false): void {
+    if (!this.routed) return;
+    const confirmed = newActivation || !this.routed.handoffId;
+    this.assign(confirmed ? this.routed.turnId : undefined, this.routed.ms);
+    if (!confirmed && this.previous) this.previous.turnId = undefined;
+    this.routed = undefined;
   }
   private assign(turnId: string | undefined, ms: number): void {
     if (turnId && this.completedTurns.has(turnId)) this.completed += ms;
@@ -46,7 +66,9 @@ export class SourceSpeechMetrics {
     if (!Number.isFinite(delta) || delta < 0 || delta > 2 * VAM_SAMPLE_INTERVAL_MS) { this.partial = true; return; }
     if (prev.active) {
       this.accepted += delta;
-      if (this.resumed && this.resumed.turnId === prev.turnId) this.resumed.ms += delta;
+      // A delayed handoff may change the displayed speaker before either burst is assigned.
+      if (this.resumed) this.resumed.ms += delta;
+      else if (this.routed) this.routed.ms += delta;
       else if (prev.turnId) this.turns.set(prev.turnId, (this.turns.get(prev.turnId) ?? 0) + delta);
       else this.partial = true; // Speech observed but not attributable to a logical turn.
     }
@@ -55,6 +77,8 @@ export class SourceSpeechMetrics {
     if (this.previous && sample.atMs < this.previous.atMs) { this.partial = true; this.previous = undefined; return; }
     if (!Number.isFinite(sample.atMs)) { this.partial = true; this.previous = undefined; return; }
     this.advance(sample.atMs);
+    // A transcript-first route with no measured samples belongs to this onset.
+    if (sample.active && !this.previous?.active && this.routed?.ms) this.settleRoute(true);
     if (eligible) this.observed = true;
     this.previous = { ...sample, eligible, turnId };
   }
@@ -63,12 +87,16 @@ export class SourceSpeechMetrics {
   }
   reset(atMs: number): void {
     this.transition(false, atMs);
+    this.settleRoute();
     // A metering reset closes the sample interval without identifying its speaker.
     this.resumed = undefined;
   }
   markPartial(): void { this.partial = true; }
   complete(turnId: string): void {
     if (this.completedTurns.has(turnId)) return;
+    // A transcript-first handoff during silence can straddle completion. Its next
+    // VAD onset confirms the earlier interval, while a reset or close leaves it partial.
+    if (this.routed?.turnId === turnId && !this.routed.handoffId) this.settleRoute();
     this.completedTurns.add(turnId); this.completed += this.turns.get(turnId) ?? 0;
   }
   snapshot() {

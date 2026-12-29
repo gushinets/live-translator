@@ -3681,7 +3681,8 @@ describe("SessionController conversation metrics", () => {
     const outbox = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn(), noProvider: vi.fn() };
     const reporter = new UsageReporter("attempt", "conversation", outbox, { automatic: false });
     const live = Object.assign(new FakeLive(), { inputMeteringReady: true, observeProductMetrics: reporter.observeProduct.bind(reporter) });
-    const audio = Object.assign(createFakeAudio(), { bufferedPlaybackEnabled: true, onSourceSample: null as AudioController["onSourceSample"] });
+    const audio = Object.assign(createFakeAudio(), { bufferedPlaybackEnabled: true, hasPendingPlayback: false,
+      onSourceSample: null as AudioController["onSourceSample"] });
     audio.audioElement.muted = false;
     const { controller } = createController({ live, audio });
     await controller.startWithLanguages({ A: "ru", B: "en" });
@@ -3699,27 +3700,381 @@ describe("SessionController conversation metrics", () => {
     return { controller, live, audio, sample, checkpoint };
   }
 
+  async function startMonitoredPlayback() {
+    const session = await startMeteredSession();
+    const { audio, live } = session;
+    const monitor = new VoiceActivityMonitor();
+    monitor.onActivity = event => emitVoice(audio, event.active);
+    monitor.onSample = audio.onSourceSample;
+    let playback = false;
+    const play = (active: boolean, turnId?: string) => {
+      playback = active;
+      if (turnId) audio.onPlaybackActivity!({ active, atMs: Date.now(), owned: true, turnId });
+      else emitPlayback(audio, active);
+    };
+    const feed = (ms: number, speaking = false) => {
+      for (let elapsed = 0; elapsed < ms; elapsed += 50) {
+        monitor.pushRms(speaking ? .1 : .001, playback, performance.now());
+        vi.advanceTimersByTime(50);
+      }
+    };
+    feed(100); feed(1000, true);
+    live.emit({ type: "session.input_transcript.delta", delta: "Где находится вокзал?", start_ms: 100, end_ms: 1100 });
+    feed(800);
+    live.emit({ type: "session.output_transcript.delta", delta: "Where is the station?", start_ms: 1300, end_ms: 2900 });
+    play(true); feed(200);
+    return { ...session, monitor, play, feed };
+  }
+
+  async function drainWithPendingCorrection() {
+    const session = await startMonitoredPlayback();
+    const { controller, live, audio, play, feed } = session;
+    const source = controller.session.activeTurn!.id;
+    audio.hasPendingPlayback = true;
+    feed(350); feed(750, true); feed(250);
+    live.emit({ type: "session.input_transcript.delta", delta: " Аэропорт", start_ms: 2450, end_ms: 3200 });
+    expect(controller.currentAttribution.unattributedTextOutputs).toBe(1);
+    feed(300); audio.hasPendingPlayback = false; feed(250);
+    play(false); // The pending word still has 50 ms left before the router flushes it.
+    return { ...session, source };
+  }
+
+  it.each(["idle flush", "late punctuation", "language change"])(
+    "credits played audio once when a correction is still routing as the queue drains (%s)", async resolution => {
+      const { controller, live, feed, checkpoint, source } = await drainWithPendingCorrection();
+      if (resolution === "language change") await controller.changeInterlocutorLanguage("es");
+      if (resolution === "late punctuation") {
+        live.emit({ type: "session.input_transcript.delta", delta: ".", start_ms: 3200, end_ms: 3200 });
+      }
+      feed(1900); await flushLifecycle();
+      expect(controller.session.recentTurns).toEqual([expect.objectContaining({
+        id: source, status: "completed", originalText: expect.stringContaining("Аэропорт"), translatedText: "Where is the station?",
+      })]);
+      expect(controller.session.participantB.language).toBe(resolution === "language change" ? "es" : "en");
+      expect(controller.inputReady).toBe(true);
+      await controller.endConversation();
+      expect(await checkpoint(6)).toMatchObject({
+        acceptedSourceSpeechMs: 2550, completedSourceSpeechMs: 2550, speechMeasurementStatus: "complete",
+        counters: { audioCompletedTurnCount: 1, textOnlyCompletedTurnCount: 0, discardedTurnCount: 0, vamFalseActiveCount: 0 },
+      });
+    });
+
+  it("discards the unfinished source on End before its correction routes", async () => {
+    const { controller, checkpoint } = await drainWithPendingCorrection();
+    await controller.endConversation();
+    await vi.advanceTimersByTimeAsync(runtime.noOutputTimeoutMs);
+    expect(controller.session.state).toBe("ended");
+    expect(await checkpoint(9)).toMatchObject({
+      acceptedSourceSpeechMs: 2550, completedSourceSpeechMs: 0, speechMeasurementStatus: "partial",
+      counters: { audioCompletedTurnCount: 0, textOnlyCompletedTurnCount: 0, discardedTurnCount: 1 },
+    });
+  });
+
+  it("settles standalone output while an unrelated source prefix still awaits a suffix", async () => {
+    const { controller, live } = createController();
+    await controller.startWithLanguages({ A: "en", B: "es" });
+    live.emit({ type: "session.output_transcript.delta", delta: "¿Dónde está la estación?", start_ms: 200, end_ms: 500 });
+    await vi.advanceTimersByTimeAsync(runtime.audioStartGraceMs - 100);
+    live.emit({ type: "session.input_transcript.delta", delta: "Thank y", start_ms: 1200, end_ms: 1500 });
+    await vi.advanceTimersByTimeAsync(runtime.captionIdleMs + 1);
+    expect(controller.session.recentTurns).toEqual([expect.objectContaining({ translationOnly: true, status: "completed" })]);
+    expect(controller.session.activeTurn).toBeUndefined();
+    expect(controller.metrics.snapshot()).toMatchObject({ audioCompletedTurnCount: 0, textOnlyCompletedTurnCount: 0 });
+    await controller.endConversation();
+  });
+
+  it.each(["source", "correction"].flatMap(kind => ["before", "during"].map(order => ({ kind, order }))))(
+    "does not credit a playback-only burst when a delayed $kind suffix arrives $order it", async ({ kind, order }) => {
+      const { controller, live, play, feed, checkpoint } = await startMonitoredPlayback();
+      const corrected = kind === "correction";
+      if (corrected) {
+        feed(600, true);
+        live.emit({ type: "session.input_transcript.delta", delta: " Я хотел сказать", start_ms: 2100, end_ms: 2500 });
+        feed(800);
+      }
+      // The suffix follows the previous packet by 50 ms. The original source
+      // can overlap early output, but neither suffix identifies the next burst.
+      const suffix = () => live.emit({ type: "session.input_transcript.delta",
+        delta: corrected ? " аэропорт." : " Подскажите, пожалуйста.",
+        start_ms: corrected ? 2550 : 1150, end_ms: corrected ? 2700 : 1350 });
+      if (order === "before") suffix();
+      feed(500, true); // Speakerphone echo with no new transcript.
+      if (order === "during") suffix();
+      feed(750); play(false); feed(1800);
+      await controller.endConversation();
+      expect(await checkpoint(7)).toMatchObject({
+        acceptedSourceSpeechMs: corrected ? 3300 : 2300, completedSourceSpeechMs: corrected ? 2400 : 1400,
+        speechMeasurementStatus: "partial", counters: { audioCompletedTurnCount: 1, vamFalseActiveCount: 1 },
+      });
+    });
+
+  it.each([100, 150, 200])("keeps a confirmed correction when B's transcript precedes VAD by one sample, %s ms after playback", async delay => {
+    const { controller, live, play, feed, checkpoint } = await startMonitoredPlayback();
+    feed(600, true);
+    live.emit({ type: "session.input_transcript.delta", delta: " Я хотел сказать, аэропорт.", start_ms: 2100, end_ms: 2700 });
+    feed(800); play(false); feed(delay);
+    // A soft reply can reach ASR before the second local onset frame.
+    // At 150 ms A completes between that transcript and B's VAD edge.
+    live.emit({ type: "session.input_transcript.delta", delta: "Thank you.", start_ms: 3400, end_ms: 3550 });
+    feed(700, true); feed(900);
+    expect(controller.session.activeTurn?.speaker).toBe("B");
+    await controller.endConversation();
+    expect(await checkpoint(6)).toMatchObject({
+      acceptedSourceSpeechMs: 3500, completedSourceSpeechMs: 2400, speechMeasurementStatus: "complete",
+      counters: { audioCompletedTurnCount: 1, discardedTurnCount: 1, vamFalseActiveCount: 0 },
+    });
+  });
+
+  it.each([false, true])("leaves a shared correction and delayed reply partial across completion, unrelated onset=%s", async unrelated => {
+    const { controller, live, play, feed, checkpoint } = await startMonitoredPlayback();
+    feed(600, true);
+    live.emit({ type: "session.input_transcript.delta", delta: " Я хотел сказать, аэропорт.", start_ms: 2100, end_ms: 2700 });
+    feed(300); feed(500, true); feed(800); play(false); feed(150);
+    live.emit({ type: "session.input_transcript.delta", delta: "Thank you.", start_ms: 3000, end_ms: 3500 });
+    feed(200);
+    if (unrelated) {
+      live.emit({ type: "session.input_transcript.delta", delta: "Давайте пойдем.", start_ms: 4400, end_ms: 4500 });
+      feed(700, true); feed(900);
+    }
+    await controller.endConversation();
+    expect(await checkpoint(7)).toMatchObject({
+      acceptedSourceSpeechMs: unrelated ? 4300 : 3200, completedSourceSpeechMs: 1400, speechMeasurementStatus: "partial",
+      counters: { audioCompletedTurnCount: 1, discardedTurnCount: unrelated ? 2 : 1, vamFalseActiveCount: 0 },
+    });
+  });
+
+  it.each(["during pause", "after restart"].flatMap(idle => ["prompt", "delayed", "continuation"].map(asr => ({ idle, asr }))))(
+    "meters a reply across a raw VAD restart with playback idle $idle, ASR=$asr",
+    async ({ idle, asr }) => {
+      const { controller, live, monitor, play, feed, checkpoint } = await startMonitoredPlayback();
+      feed(600, true);
+      live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you", start_ms: 2100, end_ms: 2700 });
+      const replyId = controller.session.activeTurn!.id;
+      feed(550);
+      expect(monitor.active).toBe(true);
+      if (idle === "during pause") play(false);
+      const continuation = asr === "continuation";
+      const next = () => live.emit({ type: "session.input_transcript.delta", start_ms: 3250, end_ms: 3850,
+        delta: continuation ? " very much." : "Я хочу туда дойти пешком." });
+      if (asr === "prompt") next();
+      feed(600, true);
+      if (asr !== "prompt") next();
+      feed(100, true); feed(800);
+      if (idle === "after restart") play(false);
+      feed(400);
+      expect(controller.session.activeTurn?.speaker).toBe(continuation ? "B" : "A");
+      live.emit({ type: "session.output_transcript.delta", delta: "Да, спасибо.", start_ms: 4000, end_ms: 4500 });
+      play(true, replyId); feed(650); play(false); feed(400);
+      await controller.endConversation();
+      // Only the first A (1400 ms) and B (1000 ms, plus any continuation) played.
+      expect(await checkpoint(7)).toMatchObject({
+        acceptedSourceSpeechMs: 3500, completedSourceSpeechMs: continuation ? 3500 : 2400, speechMeasurementStatus: "complete",
+        counters: { audioCompletedTurnCount: 2, discardedTurnCount: continuation ? 0 : 1, vamFalseActiveCount: 0 },
+      });
+    });
+
+  it.each([300, 550, 800].flatMap(gap => ["prompt", "delayed", "second after idle", "both after idle"].map(timing => ({ gap, timing }))))(
+    "meters adjacent B then A replies across $gap ms of quiet, ASR=$timing",
+    async ({ gap, timing }) => {
+      const { controller, live, monitor, play, feed, checkpoint } = await startMonitoredPlayback();
+      const reply = () => {
+        live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you", start_ms: 2100, end_ms: 2700 });
+        return controller.session.activeTurn!.id;
+      };
+      const next = () => live.emit({ type: "session.input_transcript.delta", delta: "Я хочу туда дойти пешком.",
+        start_ms: 2700 + gap, end_ms: 4200 + gap });
+      feed(600, true);
+      let replyId = timing === "prompt" ? reply() : undefined;
+      feed(gap);
+      expect(monitor.active).toBe(gap < 800);
+      feed(250, true);
+      if (timing === "delayed" || timing === "second after idle") replyId = reply();
+      play(false);
+      feed(1250, true);
+      if (timing === "prompt" || timing === "delayed") next();
+      feed(300, true); feed(800);
+      if (timing === "both after idle") replyId = reply();
+      if (timing === "both after idle" || timing === "second after idle") next();
+      feed(400);
+      expect(controller.session.activeTurn?.speaker).toBe("A");
+      live.emit({ type: "session.output_transcript.delta", delta: "Да, спасибо.", start_ms: 5400, end_ms: 5900 });
+      play(true, replyId); feed(650); play(false); feed(400);
+      await controller.endConversation();
+      // At 300 ms both speakers share one raw activation. Only A's initial
+      // 1400 ms is certain. With a raw restart we can also credit B's 1000 ms.
+      const shared = gap === 300;
+      expect(await checkpoint(8)).toMatchObject({
+        acceptedSourceSpeechMs: shared ? 4500 : 4600, completedSourceSpeechMs: shared ? 1400 : 2400,
+        speechMeasurementStatus: shared ? "partial" : "complete",
+        counters: { audioCompletedTurnCount: 2, discardedTurnCount: 1, vamFalseActiveCount: 0 },
+      });
+    });
+
+  it.each(["before", "after"])("keeps a shared activation partial when A's correction routes %s VAD onset", async order => {
+    const { controller, live, monitor, play, feed, checkpoint } = await startMonitoredPlayback();
+    // A soft opening can reach ASR before the local estimator confirms speech.
+    for (let i = 0; i < 6; i++) {
+      monitor.pushRms(.012, true, performance.now());
+      vi.advanceTimersByTime(50);
+    }
+    const correction = () => live.emit({ type: "session.input_transcript.delta", delta: " Точнее,", start_ms: 2100, end_ms: 2300 });
+    feed(50, true);
+    expect(monitor.active).toBe(false);
+    if (order === "before") correction();
+    feed(150, true);
+    expect(monitor.active).toBe(true);
+    if (order === "after") correction();
+    feed(400, true);
+    live.emit({ type: "session.input_transcript.delta", delta: " хочу туда дойти пешком.", start_ms: 2300, end_ms: 3000 });
+    feed(300); feed(250, true); play(false); feed(1250, true);
+    live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you very much.", start_ms: 3300, end_ms: 4800 });
+    feed(300, true); feed(1200);
+    await controller.endConversation();
+    expect(await checkpoint(8)).toMatchObject({
+      acceptedSourceSpeechMs: 4500, completedSourceSpeechMs: 1400, speechMeasurementStatus: "partial",
+      counters: { audioCompletedTurnCount: 1, discardedTurnCount: 1, vamFalseActiveCount: 0 },
+    });
+  });
+
+  it.each([
+    { gap: 699, late: false }, { gap: 700, late: false }, { gap: 800, late: false },
+    { gap: 800, late: true }, { gap: undefined, late: false },
+  ])("requires a full provider idle gap to credit two late B replies in one turn, gap=$gap late=$late", async ({ gap, late }) => {
+    const { controller, live, play, feed, checkpoint } = await startMonitoredPlayback();
+    feed(600, true); feed(800); feed(250, true);
+    live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you.", start_ms: 2100, end_ms: 2700 });
+    const replyId = controller.session.activeTurn!.id;
+    play(false); feed(1250, true);
+    const second = () => live.emit({ type: "session.input_transcript.delta", delta: " The train leaves at five.",
+      ...(gap === undefined ? {} : { start_ms: 2700 + gap, end_ms: 5000 }) });
+    if (!late) second();
+    feed(300, true); feed(1200);
+    live.emit({ type: "session.output_transcript.delta", delta: "Да, спасибо. Поезд уходит в пять.", start_ms: 5400, end_ms: 5900 });
+    play(true, replyId);
+    if (late) second();
+    expect(controller.session.activeTurn?.id).toBe(replyId);
+    feed(650); play(false); feed(400);
+    await controller.endConversation();
+    const separate = gap !== undefined && gap >= 700;
+    expect(await checkpoint(8)).toMatchObject({
+      acceptedSourceSpeechMs: 4600, completedSourceSpeechMs: separate ? 4600 : 1400,
+      speechMeasurementStatus: separate ? "complete" : "partial",
+      counters: { audioCompletedTurnCount: 2, discardedTurnCount: 0, vamFalseActiveCount: separate ? 0 : 1 },
+    });
+  });
+
+  it("credits a single late reply spanning a short pause without a raw restart", async () => {
+    const { controller, live, play, feed, checkpoint } = await startMonitoredPlayback();
+    feed(600, true); feed(300); feed(250, true); play(false); feed(1550, true); feed(800);
+    live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you very much.", start_ms: 2100, end_ms: 4800 });
+    const replyId = controller.session.activeTurn!.id;
+    feed(400);
+    live.emit({ type: "session.output_transcript.delta", delta: "Да, большое спасибо.", start_ms: 5400, end_ms: 5900 });
+    play(true, replyId); feed(650); play(false); feed(400);
+    await controller.endConversation();
+    expect(await checkpoint(8)).toMatchObject({
+      acceptedSourceSpeechMs: 4500, completedSourceSpeechMs: 4500, speechMeasurementStatus: "complete",
+      counters: { audioCompletedTurnCount: 2, discardedTurnCount: 0, vamFalseActiveCount: 0 },
+    });
+  });
+
+  it.each(["missing reply timing", "overlapping timestamps", "only one transcript"])(
+    "keeps a delayed handoff partial across two bursts with %s", async evidence => {
+      const { controller, live, play, feed, checkpoint } = await startMonitoredPlayback();
+      feed(600, true); feed(800); feed(250, true);
+      live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you",
+        ...(evidence === "missing reply timing" ? {} : { start_ms: 2100, end_ms: 2700 }) });
+      const replyId = controller.session.activeTurn!.id;
+      play(false); feed(1250, true);
+      if (evidence !== "only one transcript") live.emit({ type: "session.input_transcript.delta", delta: "Я хочу туда дойти пешком.",
+        start_ms: evidence === "overlapping timestamps" ? 2600 : 3500, end_ms: 5000 });
+      feed(300, true); feed(1200);
+      live.emit({ type: "session.output_transcript.delta", delta: "Да, спасибо.", start_ms: 5400, end_ms: 5900 });
+      play(true, replyId); feed(650); play(false); feed(400);
+      await controller.endConversation();
+      // B's audio played, but we cannot credit it with either unconfirmed interval.
+      expect(await checkpoint(8)).toMatchObject({
+        acceptedSourceSpeechMs: 4600, completedSourceSpeechMs: 1400, speechMeasurementStatus: "partial",
+        counters: { audioCompletedTurnCount: 2, vamFalseActiveCount: 1 },
+      });
+    });
+
+  it.each(["no overlap", "meter reset"])("keeps a single reply across a raw VAD restart with %s", async boundary => {
+    const { controller, live, audio, play, feed, checkpoint } = await startMonitoredPlayback();
+    if (boundary === "no overlap") { play(false); feed(400); }
+    feed(600, true);
+    live.emit({ type: "session.input_transcript.delta", delta: "Thank you very much.", start_ms: 2100, end_ms: 2700 });
+    const replyId = controller.session.activeTurn!.id;
+    feed(500);
+    if (boundary === "meter reset") {
+      play(false);
+      audio.onSourceSample!({ active: false, atMs: performance.now(), reset: true });
+    }
+    feed(50); feed(700, true); feed(800);
+    live.emit({ type: "session.output_transcript.delta", delta: "Спасибо большое.", start_ms: 4000, end_ms: 4500 });
+    play(true, replyId); feed(650); play(false); feed(400);
+    await controller.endConversation();
+    expect(await checkpoint(7)).toMatchObject({
+      acceptedSourceSpeechMs: 3500, completedSourceSpeechMs: 3500, speechMeasurementStatus: "complete",
+      counters: { audioCompletedTurnCount: 2, vamFalseActiveCount: 0 },
+    });
+  });
+
+  it.each([550, 1000].flatMap(gap => ["correction only", "shared reply", "reply completed"].map(scenario => ({ gap, scenario }))))(
+    "does not credit unconfirmed playback echo before a correction, quiet=$gap ms, $scenario",
+    async ({ gap, scenario }) => {
+      const { controller, live, monitor, play, feed, checkpoint } = await startMonitoredPlayback();
+      feed(1300, true); // Untranscribed speakerphone echo.
+      feed(gap);
+      expect(monitor.active).toBe(gap === 550);
+      const start = 3400 + gap;
+      feed(300, true);
+      live.emit({ type: "session.input_transcript.delta", delta: " Пять.", start_ms: start, end_ms: start + 300 });
+      if (scenario !== "correction only") {
+        feed(150); feed(500, true);
+        live.emit({ type: "session.input_transcript.delta", delta: "Thanks!", start_ms: start + 450, end_ms: start + 950 });
+      }
+      feed(800); play(false); feed(400);
+      if (scenario === "reply completed") {
+        live.emit({ type: "session.output_transcript.delta", delta: "Спасибо!", start_ms: 5500, end_ms: 5900 });
+        play(true); feed(500); play(false); feed(400);
+      }
+      await controller.endConversation();
+      // Only the original source is certain. The correction alone cannot identify
+      // either burst, and a 150 ms pause cannot separate the correction and reply.
+      expect(await checkpoint(8)).toMatchObject({
+        acceptedSourceSpeechMs: scenario === "correction only" ? 3800 : 4450,
+        completedSourceSpeechMs: 1400, speechMeasurementStatus: "partial",
+        counters: { audioCompletedTurnCount: scenario === "reply completed" ? 2 : 1, vamFalseActiveCount: gap === 550 ? 0 : 1 },
+      });
+    });
+
+  it.each([
+    { quiet: 550, gap: 449 }, { quiet: 550, gap: 450 }, { quiet: 800, gap: 699 }, { quiet: 800, gap: 700 },
+    { quiet: 800, gap: undefined },
+  ])("requires evidence of separate bursts for a late correction, quiet=$quiet ms, provider gap=$gap", async ({ quiet, gap }) => {
+    const { controller, live, play, feed, checkpoint } = await startMonitoredPlayback();
+    feed(600, true); feed(quiet); feed(250, true);
+    live.emit({ type: "session.input_transcript.delta", delta: " Точнее, аэропорт.", start_ms: 2100, end_ms: 2700 });
+    // The last packet starts later but ends earlier. It must not widen the pause.
+    live.emit({ type: "session.input_transcript.delta", delta: " Завтра.", start_ms: 2300, end_ms: 2500 });
+    feed(400, true);
+    live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you.", start_ms: gap === undefined ? undefined : 2700 + gap, end_ms: 3800 });
+    live.emit({ type: "session.input_transcript.delta", delta: " Thanks!", start_ms: 3800, end_ms: 4000 });
+    feed(800); play(false); feed(400);
+    await controller.endConversation();
+    const separate = gap === 450 || gap === 700;
+    expect(await checkpoint(7)).toMatchObject({
+      acceptedSourceSpeechMs: 3450, completedSourceSpeechMs: separate ? 2400 : 1400,
+      speechMeasurementStatus: separate ? "complete" : "partial",
+    });
+  });
+
   it.each([550, 800].flatMap(gap => ["timely", "late reply", "both late", "untimed correction"].flatMap(timing =>
     [false, true].map(completed => ({ gap, timing, completed })))))(
     "meters adjacent correction and reply across $gap ms of quiet, ASR=$timing completed=$completed",
     async ({ gap, timing, completed }) => {
-      const { controller, live, audio, checkpoint } = await startMeteredSession();
-      const monitor = new VoiceActivityMonitor();
-      monitor.onActivity = event => emitVoice(audio, event.active);
-      monitor.onSample = audio.onSourceSample;
-      let playback = false;
-      const play = (active: boolean) => { playback = active; emitPlayback(audio, active); };
-      const feed = (ms: number, speaking = false) => {
-        for (let elapsed = 0; elapsed < ms; elapsed += 50) {
-          monitor.pushRms(speaking ? .1 : .001, playback, performance.now());
-          vi.advanceTimersByTime(50);
-        }
-      };
-      feed(100); feed(1000, true);
-      live.emit({ type: "session.input_transcript.delta", delta: "Где находится вокзал?", start_ms: 100, end_ms: 1100 });
-      feed(800);
-      live.emit({ type: "session.output_transcript.delta", delta: "Where is the station?", start_ms: 1300, end_ms: 2900 });
-      play(true); feed(200);
+      const { controller, live, checkpoint, monitor, play, feed } = await startMonitoredPlayback();
       const untimed = timing === "untimed correction";
       const correction = () => live.emit({ type: "session.input_transcript.delta", delta: " Я хочу туда дойти пешком.",
         ...(untimed ? {} : { start_ms: 2100, end_ms: 3250 - gap }) });
@@ -3875,13 +4230,15 @@ describe("SessionController conversation metrics", () => {
   );
 
   it.each(["caption first", "caption delayed", "untimed source"].flatMap(timing =>
-    ["before voice", "during voice"].map(order => ({ timing, order }))))(
-    "ignores A's delayed source ending before the translation ($order, $timing)",
-    async ({ timing, order }) => {
+    ["before voice", "during voice"].flatMap(order => (timing === "untimed source" ? [[800, 900]] :
+      [[800, 900], [800, 980], [780, 980], [850, 980], [1000, 1200], [1200, 1400]])
+      .map(([start, end]) => ({ timing, order, start, end })))))(
+    "ignores A's delayed source tail around the translation ($order, $timing, $start–$end)",
+    async ({ timing, order, start, end }) => {
       const { controller, live, audio, sample, checkpoint, caption } = await startMeteredPlayback(timing === "caption delayed");
       const tail = () => {
         live.emit({ type: "session.input_transcript.delta", delta: " Подскажите, пожалуйста.",
-          ...(timing === "untimed source" ? {} : { start_ms: 800, end_ms: 900 }) });
+          ...(timing === "untimed source" ? {} : { start_ms: start, end_ms: end }) });
         if (timing === "caption delayed") caption();
       };
       if (order === "before voice") tail();
@@ -3900,6 +4257,92 @@ describe("SessionController conversation metrics", () => {
       });
     },
   );
+
+  it.each(["before", "during"].flatMap(order => [2000, 2200].map(start => ({ order, start }))))(
+    "keeps B's suffix $order A's next voice provisional while A's first translation plays, start=$start",
+    async ({ order, start }) => {
+      const { controller, live, audio, sample, checkpoint } = await startMeteredPlayback();
+      emitVoice(audio, true); sample(400, true);
+      live.emit({ type: "session.input_transcript.delta", delta: "Yes, thank you", start_ms: 1600, end_ms: 2000 });
+      const replyId = controller.session.activeTurn!.id;
+      sample(500, true); sample(250); emitVoice(audio, false); sample(100);
+      const suffix = () => live.emit({ type: "session.input_transcript.delta", delta: " very much.", start_ms: start, end_ms: 2400 });
+      if (order === "before") suffix();
+      emitVoice(audio, true); sample(200, true);
+      if (order === "during") suffix();
+      sample(400, true);
+      live.emit({ type: "session.input_transcript.delta", delta: "Давайте пойдем.", start_ms: 3000, end_ms: 3500 });
+      sample(300, true); sample(250); emitVoice(audio, false);
+      emitPlayback(audio, false); sample(400);
+      live.emit({ type: "session.output_transcript.delta", delta: "Да, спасибо большое.", start_ms: 2600, end_ms: 2800 });
+      audio.onPlaybackActivity!({ active: true, atMs: Date.now(), owned: true, turnId: replyId });
+      sample(700); emitPlayback(audio, false); sample(400);
+      await controller.endConversation();
+      expect(await checkpoint(6)).toMatchObject({
+        acceptedSourceSpeechMs: 2800, completedSourceSpeechMs: 1900, speechMeasurementStatus: "complete",
+        counters: { audioCompletedTurnCount: 2, discardedTurnCount: 1, vamFalseActiveCount: 0 },
+      });
+    },
+  );
+
+  it.each(["before A plays", "after A starts", "already translated"])("keeps a reply's route until its own playback (%s)", async order => {
+    const { controller, live, audio, sample, checkpoint } = await startMeteredSession();
+    emitVoice(audio, true);
+    live.emit({ type: "session.input_transcript.delta", delta: "Где находится вокзал?", start_ms: 0, end_ms: 800 });
+    const firstId = controller.session.activeTurn!.id;
+    sample(1000, true); sample(250); emitVoice(audio, false); sample(800);
+    live.emit({ type: "session.output_transcript.delta", delta: "Where is the station?", start_ms: 900, end_ms: 1400 });
+    const reply = () => live.emit({ type: "session.input_transcript.delta", delta: "Thanks!", start_ms: 1500, end_ms: 1950 });
+    if (order !== "after A starts") reply();
+    audio.onPlaybackActivity!({ active: true, atMs: Date.now(), owned: true, turnId: firstId });
+    if (order === "after A starts") reply();
+    const replyId = controller.session.activeTurn!.id;
+    const playReply = () => {
+      live.emit({ type: "session.output_transcript.delta", delta: "Спасибо!", start_ms: 2200, end_ms: 2400 });
+      audio.onPlaybackActivity!({ active: true, atMs: Date.now(), owned: true, turnId: replyId });
+    };
+    // A continuous switch to B's playback retires B's transcript even without
+    // a playback-idle edge. A subsequent unconfirmed voice is independent.
+    const stale = order === "already translated";
+    if (stale) { sample(500); playReply(); }
+    emitVoice(audio, true); sample(900, true); sample(250); emitVoice(audio, false);
+    if (!stale) { emitPlayback(audio, false); sample(400); playReply(); }
+    sample(500); emitPlayback(audio, false); sample(1000);
+    expect(await checkpoint(6)).toMatchObject({
+      acceptedSourceSpeechMs: 1900, completedSourceSpeechMs: stale ? 1000 : 1900,
+      speechMeasurementStatus: stale ? "partial" : "complete",
+      counters: { audioCompletedTurnCount: 2, vamFalseActiveCount: stale ? 1 : 0 },
+    });
+  });
+
+  it.each([
+    { corrected: false, suffix: false }, { corrected: false, suffix: true },
+    { corrected: true, suffix: false }, { corrected: true, suffix: true },
+  ])("keeps a quick handoff independent of A's late caption, correction=$corrected, suffix=$suffix", async ({ corrected, suffix }) => {
+    const { controller, live, audio, sample, checkpoint, caption } = await startMeteredPlayback(true);
+    emitVoice(audio, true); sample(300, true);
+    if (corrected) live.emit({ type: "session.input_transcript.delta", delta: " Я хочу туда дойти пешком.", start_ms: 1500, end_ms: 1950 });
+    if (suffix) live.emit({ type: "session.input_transcript.delta", delta: " Сейчас.",
+      start_ms: corrected ? 2000 : 1000, end_ms: corrected ? 2050 : 1200 });
+    sample(300, true);
+    live.emit({ type: "session.input_transcript.delta", delta: "Thanks!", start_ms: 2100, end_ms: 2400 });
+    caption();
+    sample(300, true); sample(250); emitVoice(audio, false);
+    emitPlayback(audio, false); sample(400);
+    expect(controller.session.activeTurn?.speaker).toBe("B");
+    const status = corrected ? "partial" : "complete";
+    expect(await checkpoint(4)).toMatchObject({
+      acceptedSourceSpeechMs: 1900, completedSourceSpeechMs: 1000, speechMeasurementStatus: status,
+      counters: { audioCompletedTurnCount: 1, vamFalseActiveCount: 0 },
+    });
+    live.emit({ type: "session.output_transcript.delta", delta: "Спасибо!", start_ms: 2600, end_ms: 3000 });
+    emitPlayback(audio, true); sample(500); emitPlayback(audio, false); sample(400);
+    await controller.endConversation();
+    expect(await checkpoint(5)).toMatchObject({
+      acceptedSourceSpeechMs: 1900, completedSourceSpeechMs: corrected ? 1300 : 1900, speechMeasurementStatus: status,
+      counters: { audioCompletedTurnCount: 2, vamFalseActiveCount: 0 },
+    });
+  });
 
   it.each(["before voice", "during voice", "missing"])("credits a transcript-first correction only after its timing is confirmed, caption %s", async order => {
     const { controller, live, audio, sample, checkpoint, caption } = await startMeteredPlayback(true);
@@ -3970,6 +4413,23 @@ describe("SessionController conversation metrics", () => {
       acceptedSourceSpeechMs: 1900, completedSourceSpeechMs: 1900, speechMeasurementStatus: "complete",
       counters: { audioCompletedTurnCount: 2, vamFalseActiveCount: 0 },
     });
+  });
+
+  it.each(["15", ","])("retires an unconfirmed overlap after a late historical prefix %s flushes", async delta => {
+    const { controller, live, audio, sample, checkpoint } = await startMeteredPlayback();
+    emitVoice(audio, true); sample(900, true); sample(250); emitVoice(audio, false);
+    emitPlayback(audio, false); sample(runtime.outputSettleGraceMs + 300);
+    live.emit({ type: "session.input_transcript.delta", delta, start_ms: 0, end_ms: 100 });
+    sample(runtime.captionIdleMs - 50);
+    expect((await checkpoint(3)).counters.vamFalseActiveCount).toBe(0);
+    sample(100);
+    expect(controller.session.activeTurn).toBeUndefined();
+    expect(await checkpoint(4)).toMatchObject({
+      acceptedSourceSpeechMs: 1900, completedSourceSpeechMs: 1000, speechMeasurementStatus: "partial",
+      counters: { audioCompletedTurnCount: 1, vamFalseActiveCount: 1 },
+    });
+    await controller.endConversation();
+    expect((await checkpoint(5)).counters.vamFalseActiveCount).toBe(1);
   });
 
   it.each(["transcript first", "before playback idle", "after playback idle", "voice first", "pending prefix", "historical fragment", "late transcript"])(

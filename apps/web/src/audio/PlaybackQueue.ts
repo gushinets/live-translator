@@ -7,7 +7,7 @@ import {
 /** PCM stays in memory for this media generation only. No transcript-based timing. */
 export class PlaybackQueue {
   onPlaybackTurn: ((turnId: string | undefined, active: boolean) => void) | null = null;
-  private readonly owners: Array<{ turnId: string | undefined; count: number; span: number }> = [];
+  private readonly owners: Array<{ turnId: string | undefined; count: number; span: number; leadingQuiet: number }> = [];
   private readonly captionTurns = new Set<string>();
   private inputTurnId: string | undefined;
   private inputSpan = 0;
@@ -37,6 +37,7 @@ export class PlaybackQueue {
   private prerollWrite = 0;
   private prerollCount = 0;
   private prerollHold = 0;
+  private broadbandOnsetSamples = 0;
   private tail = 0;
   private quiet = 0;
   private audible = false;
@@ -68,7 +69,9 @@ export class PlaybackQueue {
   }
   setPlaybackAllowed(allowed: boolean): void {
     this.playbackAllowed = allowed;
-    this.playbackSpan = this.owners[0]?.span;
+    // A grant can start with decoder noise. Only shift() can claim that word once its onset plays.
+    const first = this.owners[0];
+    this.playbackSpan = first?.leadingQuiet === 0 ? first.span : undefined;
     this.holdNextSpan = false;
   }
   setTurn(turnId: string | undefined): void {
@@ -125,6 +128,7 @@ export class PlaybackQueue {
     this.energy = this.energySum = this.differenceEnergy = this.previousSample = this.energySamples = 0;
     this.noiseFloor = VAM_WARMUP_RMS_MAX;
     this.quietSpeech = this.broadbandPrefix = false;
+    this.broadbandOnsetSamples = 0;
     this.noiseRiseSamples = 0;
     this.noiseRiseFloor = Infinity;
   }
@@ -143,7 +147,7 @@ export class PlaybackQueue {
         this.observeIncoming(voiced);
         output[i] = value;
         this.observePlayed(value, this.inputTurnId);
-        this.prerollCount = this.prerollHold = this.tail = 0;
+        this.prerollCount = this.prerollHold = this.broadbandOnsetSamples = this.tail = 0;
         continue;
       }
       // Free the outgoing slot before receiving another sample, including a synthetic silent tail.
@@ -154,11 +158,15 @@ export class PlaybackQueue {
       }
       // Keep quiet phonemes around speech, but don't queue minutes of dead air.
       if (voiced) {
-        for (let n = this.prerollCount; n > 0; n--)
-          this.push(this.preroll[(this.prerollWrite - n + this.preroll.length) % this.preroll.length]!);
-        this.prerollCount = this.prerollHold = 0;
+        for (let n = this.prerollCount; n > 0; n--) {
+          const sample = this.preroll[(this.prerollWrite - n + this.preroll.length) % this.preroll.length]!;
+          // A confirmed word may start with a quiet vowel or an earlier unvoiced consonant.
+          const consonant = n <= this.broadbandOnsetSamples && Math.abs(sample) > this.noiseFloor * VAM_ACTIVE_NOISE_MULTIPLIER;
+          this.push(sample, consonant || (this.quietSpeech && n < this.energyFrameSamples && sample !== 0));
+        }
+        this.prerollCount = this.prerollHold = this.broadbandOnsetSamples = 0;
         this.tail = this.tailSamples;
-        this.push(value);
+        this.push(value, true);
       } else if (this.tail > 0) {
         this.tail--;
         this.push(value);
@@ -167,6 +175,7 @@ export class PlaybackQueue {
         this.prerollWrite = (this.prerollWrite + 1) % this.preroll.length;
         // A brief closure must not erase an onset still inside the finite ring.
         if (this.broadbandPrefix) this.prerollHold = this.tailSamples;
+        if (this.broadbandOnsetSamples && ++this.broadbandOnsetSamples > this.preroll.length) this.broadbandOnsetSamples = 0;
         this.prerollCount = Math.min(this.prerollCount + 1, this.prerollHold > 0 ? this.preroll.length : this.prerollSamples);
       }
       // Keep the final captured tail sample in its original span.
@@ -210,6 +219,11 @@ export class PlaybackQueue {
           if (!this.broadbandPrefix) this.noiseFloor = candidate < this.noiseFloor ? candidate
             : this.noiseFloor + this.noiseRiseAlpha * (candidate - this.noiseFloor);
           else {
+            // Remember a rise above the learned broadband floor only within preroll.
+            // Steady decoder noise ages out without ever opening the playback gate.
+            if (!this.broadbandOnsetSamples && candidate > this.noiseFloor * VAM_QUIET_NOISE_MULTIPLIER) {
+              this.broadbandOnsetSamples = this.energyFrameSamples - 1;
+            }
             // Keep rising broadband levels provisional for the 250 ms prefix.
             // Its minimum retains the earlier floor when a louder consonant
             // starts during an established noise interval; falls apply at once.
@@ -258,7 +272,10 @@ export class PlaybackQueue {
     this.read = (this.read + 1) % this.samples.length;
     this.count--;
     const owner = this.owners[0]!;
-    this.playbackSpan = owner.span;
+    // Silent preroll cannot claim the current grant for the next phrase.
+    // Use the capture detector so even speech below the playback VAD floor qualifies.
+    if (owner.leadingQuiet > 0) owner.leadingQuiet--;
+    else this.playbackSpan = owner.span;
     if (--owner.count === 0) this.owners.shift();
     this.observePlayed(value, owner.turnId);
     return value;
@@ -278,7 +295,7 @@ export class PlaybackQueue {
     }
   }
 
-  private push(value: number): void {
+  private push(value: number, voiced = false): void {
     if (this.count === this.samples.length) {
       this.clear();
       this.failed = true;
@@ -287,7 +304,9 @@ export class PlaybackQueue {
     this.samples[(this.read + this.count) % this.samples.length] = value;
     this.count++;
     const owner = this.owners.at(-1);
-    if (owner && owner.span === this.inputSpan && owner.turnId === this.inputTurnId) owner.count++;
-    else this.owners.push({ turnId: this.inputTurnId, count: 1, span: this.inputSpan });
+    if (owner && owner.span === this.inputSpan && owner.turnId === this.inputTurnId) {
+      if (!voiced && owner.leadingQuiet === owner.count) owner.leadingQuiet++;
+      owner.count++;
+    } else this.owners.push({ turnId: this.inputTurnId, count: 1, span: this.inputSpan, leadingQuiet: voiced ? 0 : 1 });
   }
 }
