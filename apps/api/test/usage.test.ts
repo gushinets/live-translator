@@ -35,7 +35,7 @@ describe("cumulative usage ingestion", () => {
   it("records client identification separately, preserves protocol fields, and ignores malformed diagnostics", async () => {
     const f = await fixture(1, "bundle:index-NEW.js");
     expect(f.row()).toMatchObject({ client_build_id: "bundle:index-NEW.js", interpreter_prompt_id: null,
-      app_version: "usage-test", prompt_version: "silent-pre-interpreter-v1" });
+      app_version: "usage-test", model: "gpt-live-1.2", prompt_version: "silent-pre-interpreter-v1" });
     const interpreterPromptId = `sha256:${"a".repeat(64)}`;
     const response = await f.put({ checkpointSeconds: 2 }).set("X-Live-Translator-Build", "bundle:index-NEW.js")
       .set("X-Live-Translator-Prompt", interpreterPromptId).expect(200);

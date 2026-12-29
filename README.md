@@ -6,13 +6,13 @@
 
 ## Дизайн и состояния приложения
 
-| Говорит участник A | Говорит участник B | Идёт озвучка перевода |
-|---|---|---|
-| [<img src="docs/images/app-states/01-source-a-speaking.png" width="220" alt="Участник A говорит по-русски; собеседник ждёт перевода">](docs/images/app-states/01-source-a-speaking.png) | [<img src="docs/images/app-states/02-source-b-speaking.png" width="220" alt="Участник B говорит по-английски; владелец телефона ждёт перевода">](docs/images/app-states/02-source-b-speaking.png) | [<img src="docs/images/app-states/03-translation-playing.png" width="220" alt="Идёт озвучка перевода; микрофон выключен">](docs/images/app-states/03-translation-playing.png) |
+| Говорит участник A | Говорит участник B |
+|---|---|
+| [<img src="docs/images/app-states/01-source-a-speaking.png" width="220" alt="Участник A говорит по-русски; собеседник ждёт перевода">](docs/images/app-states/01-source-a-speaking.png) | [<img src="docs/images/app-states/02-source-b-speaking.png" width="220" alt="Участник B говорит по-английски; владелец телефона ждёт перевода">](docs/images/app-states/02-source-b-speaking.png) |
 
-| Пауза после озвучки | Микрофон готов | Разговор завершён |
-|---|---|---|
-| [<img src="docs/images/app-states/04-post-playback-pause.png" width="220" alt="Короткая пауза после перевода; микрофон скоро включится">](docs/images/app-states/04-post-playback-pause.png) | [<img src="docs/images/app-states/05-microphone-ready.png" width="220" alt="Микрофон включён; можно говорить">](docs/images/app-states/05-microphone-ready.png) | [<img src="docs/images/app-states/06-conversation-ended.png" width="220" alt="Разговор завершён; текст остаётся на экране">](docs/images/app-states/06-conversation-ended.png) |
+| Микрофон готов | Разговор завершён |
+|---|---|
+| [<img src="docs/images/app-states/05-microphone-ready.png" width="220" alt="Микрофон включён; можно говорить">](docs/images/app-states/05-microphone-ready.png) | [<img src="docs/images/app-states/06-conversation-ended.png" width="220" alt="Разговор завершён; текст остаётся на экране">](docs/images/app-states/06-conversation-ended.png) |
 
 ## Как пользоваться
 
@@ -22,7 +22,7 @@
 4. Говорите по очереди, ориентируясь на подсказки в своей панели. Приложение задаёт модели последовательный перевод после завершения реплики.
 5. Нажмите «Завершить», чтобы закрыть разговор. Его текст останется доступен для просмотра до возврата на начальный экран.
 
-Во время озвучки перевода и короткой паузы после неё захват речи закрыт для защиты от эха. Речь в этот момент не записывается. Принадлежность реплик определяется по выбранным языкам; обязательного чередования A → B нет.
+Во время озвучки приложение продолжает передавать звук с микрофона, чтобы собеседник мог закончить фразу или исправить деталь. Приложение запрашивает у браузера эхоподавление, а у GPT-Live-1.2 дополнительное время на паузы (`speech_eagerness: "low"`). Модель получает инструкцию игнорировать звук динамика. На большой громкости возможен повторный перевод эха. Любой участник может говорить несколько раз подряд.
 
 ## Устройство проекта
 
@@ -47,7 +47,7 @@ flowchart LR
 
 ## Локальный запуск
 
-Нужны **Node.js 24.5 или новее** (для встроенной поддержки прокси), **pnpm 10.34.1**, браузер с микрофоном, WebRTC и Web Audio, а также ключ OpenAI с доступом к используемой в коде модели `gpt-live-1`. Для перевода нужен интернет; PWA-кеш не делает перевод автономным.
+Нужны **Node.js 24.5 или новее** (для встроенной поддержки прокси), **pnpm 10.34.1**, браузер с микрофоном, WebRTC и Web Audio, а также ключ OpenAI с доступом к используемой в коде модели `gpt-live-1.2`. Для перевода нужен интернет; PWA-кеш не делает перевод автономным.
 
 Команды ниже приведены для PowerShell. Если не указано иное, выполняйте их из корня репозитория.
 

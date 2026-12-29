@@ -3,6 +3,7 @@ import { assertAppendWithinBudget } from "./LiveEvents";
 import { supportedLanguageCodes } from "../side/SideResolver";
 import {
   buildAuthoritativeContext,
+  buildFirstSteering,
   buildInterpreterInstructions,
   buildSteering,
   buildUnfinishedTurnWarning,
@@ -10,7 +11,8 @@ import {
 
 describe("fixed interpreter languages", () => {
   it("keeps the pair explicit and does not steer by turn order", () => {
-    const text = buildInterpreterInstructions({ A: "ru", B: "en" });
+    const pair = { A: "ru", B: "en" };
+    const text = buildInterpreterInstructions(pair) + "\n" + buildFirstSteering(pair);
     expect(text).toContain("BEGIN_INTERPRETER_MODE");
     expect(text).toContain("Participant A speaks Russian (ru)");
     expect(text).toContain("Participant B speaks English (en)");
@@ -27,11 +29,22 @@ describe("fixed interpreter languages", () => {
     expect(buildSteering({ A: "ru", B: "en" })).toContain("Never change these language assignments");
   });
 
+  it("distinguishes speakerphone echo from genuine corrections and continuations", () => {
+    const pair = { A: "ru", B: "es" };
+    const text = buildFirstSteering(pair);
+    expect(text).toContain("Two people share one phone on speaker.");
+    expect(text).toContain("Never interpret your own playback back to either person.");
+    expect(text).toContain("Translate that new speech once, even if it is only a number, a name or the end of a sentence.");
+    expect(text).toContain("Keep the same direction for a speaker's continuation. Switch direction for a reply from the other person.");
+    expect(text.endsWith(buildSteering(pair))).toBe(true);
+  });
+
   it("fits the provider append budget for every supported language pair", () => {
     const languages = supportedLanguageCodes();
     for (const A of languages) for (const B of languages) {
       if (A === B) continue;
       expect(() => assertAppendWithinBudget(buildInterpreterInstructions({ A, B })), `${A}/${B}`).not.toThrow();
+      expect(() => assertAppendWithinBudget(buildFirstSteering({ A, B })), `${A}/${B}`).not.toThrow();
     }
   });
 });

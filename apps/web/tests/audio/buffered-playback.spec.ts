@@ -1,16 +1,36 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import type {} from "./harness";
 
-test.beforeEach(async ({ page }) => {
+async function startHarness(page: Page, { isolate = false } = {}) {
   page.on("pageerror", error => console.log("PAGE ERROR", error.message));
-  await page.goto("/tests/audio/harness.html");
+  await page.goto(isolate ? "/tests/audio/harness.html?isolate" : "/tests/audio/harness.html");
   test.skip(await page.evaluate(() => typeof AudioContext === "undefined"),
     "This browser build has no Web Audio API (Windows WebKit); run on a Web Audio capable host.");
   await page.locator("#start").click();
   await page.waitForFunction(() => !!window.audioHarness);
+}
+
+test("WebRTC carries a correction during buffered playback and respects explicit capture mute", async ({ page }) => {
+  await startHarness(page);
+  await page.evaluate(() => window.audioHarness.useWebRtc());
+  await page.evaluate(() => { window.audioHarness.remote.gain.value = .1; });
+  await expect.poll(() => page.evaluate(() => window.audioHarness.readRms())).toBeGreaterThan(.02);
+  await page.evaluate(() => { window.audioHarness.mic.gain.value = .2; });
+  await expect.poll(() => page.evaluate(() => window.audioHarness.readReceivedMicRms())).toBeGreaterThan(.02);
+  expect(await page.evaluate(() => window.audioHarness.readRms())).toBeGreaterThan(.02);
+  expect(await page.evaluate(() => window.audioHarness.inputTransitions)).toEqual([]);
+  await page.evaluate(() => {
+    window.audioHarness.controller.setCaptureEnabled(false);
+    window.audioHarness.remote.gain.value = 0;
+  });
+  await expect.poll(() => page.evaluate(() => window.audioHarness.readReceivedMicRms())).toBeLessThan(.001);
+  await expect.poll(() => page.evaluate(() => window.audioHarness.controller.hasPendingPlayback)).toBe(false);
+  expect(await page.evaluate(() => window.audioHarness.controller.getCaptureStream()!.getAudioTracks()[0]!.enabled)).toBe(false);
+  expect(await page.evaluate(() => window.audioHarness.errors)).toBe(0);
 });
 
 test("real AudioWorklet keeps an interrupted utterance out of WebRTC until a complete repeat", async ({ page }) => {
+  await startHarness(page, { isolate: true });
   await page.evaluate(() => window.audioHarness.useWebRtc());
   await page.evaluate(() => {
     window.audioHarness.mic.gain.value = .2;
@@ -57,6 +77,7 @@ test("real AudioWorklet keeps an interrupted utterance out of WebRTC until a com
 });
 
 test("speech starting exactly at the echo tail remains gated through its whole duration", async ({ page }) => {
+  await startHarness(page, { isolate: true });
   await page.evaluate(() => window.audioHarness.useWebRtc());
   await page.evaluate(() => {
     const h = window.audioHarness;
@@ -84,6 +105,7 @@ test("speech starting exactly at the echo tail remains gated through its whole d
 });
 
 test("an 800ms pause inside a long source does not start queued playback or cut its continuation", async ({ page }) => {
+  await startHarness(page);
   await page.evaluate(() => window.audioHarness.useWebRtc());
   await page.evaluate(() => { window.audioHarness.mic.gain.value = .2; });
   await expect.poll(() => page.evaluate(() => window.audioHarness.readReceivedMicRms())).toBeGreaterThan(.02);
@@ -102,12 +124,13 @@ test("an 800ms pause inside a long source does not start queued playback or cut 
   expect(await page.evaluate(() => window.audioHarness.readRms())).toBeLessThan(.001);
   await page.evaluate(() => { window.audioHarness.mic.gain.value = 0; window.audioHarness.remote.gain.value = 0; });
   await expect.poll(() => page.evaluate(() => window.audioHarness.readRms()), { intervals: [20] }).toBeGreaterThan(.02);
-  expect(await page.evaluate(() => window.audioHarness.controller.getCaptureStream()!.getAudioTracks()[0]!.enabled)).toBe(false);
-  await expect.poll(() => page.evaluate(() => window.audioHarness.controller.playbackInputBlocked)).toBe(false);
+  expect(await page.evaluate(() => window.audioHarness.controller.getCaptureStream()!.getAudioTracks()[0]!.enabled)).toBe(true);
+  expect(await page.evaluate(() => window.audioHarness.inputTransitions)).toEqual([]);
   expect(await page.evaluate(() => window.audioHarness.errors)).toBe(0);
 });
 
 test("explicit direct playback streams during speech, lifecycle closure and replacement discard old PCM", async ({ page }) => {
+  await startHarness(page);
   await page.evaluate(() => {
     window.audioHarness.controller.setNonInterrupting(false);
     window.audioHarness.mic.gain.value = .2;
@@ -132,6 +155,7 @@ test("explicit direct playback streams during speech, lifecycle closure and repl
 });
 
 test("conversation has no playback switch and keeps its actions usable on a narrow phone", async ({ page }, testInfo) => {
+  await startHarness(page);
   await expect(page.getByRole("switch")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Язык собеседника" })).toHaveCount(0);
   for (const width of [390, 320]) {
@@ -148,6 +172,7 @@ test("conversation has no playback switch and keeps its actions usable on a narr
 
 
 test("real WebRTC receiver decodes through the worklet in both playback modes", async ({ page }) => {
+  await startHarness(page);
   await page.evaluate(() => window.audioHarness.useWebRtc());
   await page.evaluate(() => window.audioHarness.controller.setNonInterrupting(false));
   // As in a real translation, source speech precedes the generated reply.
@@ -173,6 +198,7 @@ test("real WebRTC receiver decodes through the worklet in both playback modes", 
 
 for (const delayMs of [100, 400]) {
   test(`real WebRTC continuation ${delayMs} ms after release recloses both input tracks`, async ({ page }) => {
+    await startHarness(page, { isolate: true });
     await page.evaluate(() => window.audioHarness.useWebRtc());
     await page.evaluate(delay => {
       const h = window.audioHarness;

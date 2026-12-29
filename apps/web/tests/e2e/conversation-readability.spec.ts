@@ -217,7 +217,7 @@ for (const resizeGuidance of [false, true]) {
     if (resizeGuidance) {
       await harness.bufferedPlayback(true);
       await harness.playbackActive();
-      await expect(page.getByTestId("participant-guidance-B")).toContainText("Translation playing");
+      await expect(page.getByTestId("participant-guidance-B")).toContainText("You can speak");
     }
     await page.clock.resume();
     const anchors = [
@@ -235,7 +235,7 @@ for (const resizeGuidance of [false, true]) {
     }
     const guidance = page.getByTestId("participant-guidance-B");
     const height = (await guidance.boundingBox())!.height;
-    // Deliver both updates before the next paint, including the playback-to-tail transition.
+    // Deliver both updates and the end of playback before the next paint.
     await page.evaluate(({ resize, height }) => new Promise<void>(resolve => requestAnimationFrame(() => {
       window.__liveTranslatorTestLive!.emit({
         type: "session.output_transcript.delta",
@@ -255,7 +255,7 @@ for (const resizeGuidance of [false, true]) {
     })), { resize: resizeGuidance, height });
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     if (resizeGuidance) {
-      await expect(guidance).toContainText("One moment");
+      await expect(guidance).toContainText("You can speak");
       expect((await guidance.boundingBox())!.height).not.toBe(height);
     }
     for (const [index, anchor] of anchors.entries()) {

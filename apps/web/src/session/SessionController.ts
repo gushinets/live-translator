@@ -1,6 +1,8 @@
 import { COUNTER_NAMES, type MetricCounters } from "../metrics/UsageTypes";
+import type { SpeechHandoff } from "../metrics/SourceSpeechMetrics";
 import { BackendClient } from "../api/BackendClient";
 import { AudioController, type PlaybackActivityEvent, type PlaybackInputState } from "../audio/AudioController";
+import { VAM_EXIT_QUIET_MS } from "../audio/VoiceActivityEstimator";
 import type { AudioActivityEvent } from "../audio/VoiceActivityMonitor";
 import { runtime } from "../config/runtime";
 import {
@@ -27,6 +29,7 @@ import {
 } from "../live/LiveEvents";
 import {
   buildAuthoritativeContext,
+  buildFirstSteering,
   buildInterpreterInstructions,
   buildSteering,
   buildUnfinishedTurnWarning,
@@ -87,6 +90,7 @@ export interface SessionControllerDeps {
     playOutput?: AudioController["playOutput"];
     cancelPendingMedia?: AudioController["cancelPendingMedia"];
     detachRemoteStream?: AudioController["detachRemoteStream"];
+    bufferedPlaybackEnabled?: boolean;
     hasPendingPlayback?: boolean;
     rawPlaybackActive?: AudioController["rawPlaybackActive"];
     onRemoteAudioSample?: AudioController["onRemoteAudioSample"];
@@ -200,6 +204,18 @@ export class SessionController {
   private lastOutputSide: Side | undefined;
   private readonly routingTurnIds = new Set<string>();
   private sourceVoiceActive: boolean | undefined;
+  private rawVoiceActive: boolean | undefined;
+  private voiceOverlappedPlayback = false;
+  private transcriptFirst: { turnId: string; continuation: boolean } | undefined;
+  private deferredCorrection: { turnId: string; endMs: number; continuation: boolean } | undefined;
+  private pendingVoice: {
+    overlap: boolean;
+    priorTurnId?: string;
+    prePlaybackRestartMs?: number;
+    earlier?: { turnId: string; separateOverlap?: boolean; afterClose: boolean; untimed?: boolean; candidateId?: string };
+    continuationId?: string;
+    timer?: number | null; // null once the caption window has elapsed with routing still pending.
+  } | undefined;
   private resumedSourceIdle: { turnId: string; atMs: number; observedThroughMs?: number } | undefined;
   private remotePlaybackGeneration = 0;
   private remotePlaybackState: RemotePlaybackState = "ready";
@@ -389,7 +405,7 @@ export class SessionController {
       if (!languages.A || !languages.B || languages.A === languages.B) throw new Error("Invalid retained language pair");
       await live.appendInstructions(buildInterpreterInstructions({ A: languages.A, B: languages.B }), { kind: "startup_interpreter" });
       if (!current()) throw new Error("Resume cancelled");
-      await live.appendInstructions(buildSteering({ A: languages.A, B: languages.B }),
+      await live.appendInstructions(buildFirstSteering({ A: languages.A, B: languages.B }),
         { kind: "first_steering", sessionState: "suspended" });
       if (!current()) throw new Error("Resume cancelled");
     }
@@ -1207,7 +1223,7 @@ export class SessionController {
 
       try {
         await live.appendInstructions(
-          buildSteering(languages),
+          buildFirstSteering(languages),
           {
             kind: "first_steering",
             sessionState: this.currentSession.state,
@@ -1517,7 +1533,17 @@ export class SessionController {
         this.notify();
       });
     };
-    this.audio.onSourceSample = sample => this.observeMetrics(undefined, sample);
+    this.audio.onSourceSample = sample => {
+      // Playback can end during a reply, before the next speaker enters within tail grace.
+      if (sample.reset || !this.sourceVoiceActive) this.voiceOverlappedPlayback = false;
+      else if (this.playbackActive) this.voiceOverlappedPlayback = true;
+      // The estimator can restart within the monitor's source-tail grace. Split
+      // measurement only; the conversation still sees one continuous VAD turn.
+      if (sample.active && this.rawVoiceActive === false && this.sourceVoiceActive && this.audio.bufferedPlaybackEnabled &&
+          (this.voiceOverlappedPlayback || this.currentSession.activeTurn?.audioOutputStarted)) this.beginBufferedVoice(false);
+      this.rawVoiceActive = sample.reset ? undefined : sample.active;
+      this.observeMetrics(undefined, sample);
+    };
     this.audio.onPlaybackInputBlocked = () => this.notify();
     this.audio.onVoiceActivity = (event) => {
       void this.handleVoiceActivity(event);
@@ -1649,7 +1675,8 @@ export class SessionController {
         let active = this.currentSession.activeTurn;
         if (earliestFragmentStart(active?.sourceFragments) === undefined) this.closePreviousSourceInterval(first);
         const playback = this.playbackTurnId ? findSessionTurn(this.currentSession, this.playbackTurnId) : undefined;
-        if (side !== undefined && playback?.speaker !== undefined && side !== playback.speaker &&
+        // Buffered PCM keeps playing across a reply. Its worklet reports when the previous turn ends.
+        if (!this.audio.bufferedPlaybackEnabled && side !== undefined && playback?.speaker !== undefined && side !== playback.speaker &&
             !playback.audioOutputInterrupted && !["completed", "failed", "discarded", "unresolved"].includes(playback.status)) {
           this.dispatch({ type: "AUDIO_INTERRUPTED", turnId: playback.id, nowMs: Date.now() });
         }
@@ -1681,6 +1708,7 @@ export class SessionController {
           }
         }
       }
+      if (this.pendingVoice?.timer === null && !this.sourceRouter.hasPending) this.finishCaptionWindow();
       if (groups.length || this.sourceRouter.hasPending) this.projectAttribution();
     } finally {
       this.sourceUpdateInProgress = false;
@@ -1825,6 +1853,14 @@ export class SessionController {
       if (this.attribution.outputs.length) this.dialogueTranscript.setOutputs(this.attribution.outputs, this.languages);
       if (this.attribution.outputs.length) this.currentSession = sessionReducer(this.currentSession,
         { type: "OUTPUT_ATTRIBUTION", outputs: this.attribution.outputs.filter(output => !output.languagePending), sourceIds: this.routingTurns().map(turn => turn.id) });
+      const active = this.currentSession.activeTurn;
+      if (this.deferredCorrection && active?.id === this.deferredCorrection.turnId) {
+        const start = earliestFragmentStart(active.outputFragments);
+        if (start !== undefined) {
+          if (this.deferredCorrection.endMs > start) this.confirmBufferedSpeech(active.id, this.deferredCorrection.continuation);
+          this.deferredCorrection = undefined;
+        }
+      }
     }
     this.refreshNoOutputHints();
     this.notify();
@@ -1854,6 +1890,257 @@ export class SessionController {
     this.providerRecoveryGeneration = undefined;
   }
 
+  // Source fragments are ordered by provider start time. A correction starts
+  // after a full idle gap, and overlapping packets cannot shorten its duration.
+  private correctionEnd(source: Turn, fragment?: TranscriptFragment): number | undefined {
+    let end: number | undefined;
+    let correction = false;
+    for (const part of source.sourceFragments) {
+      if (!/[\p{L}\p{N}]/u.test(part.text)) continue;
+      if (part.startMs === undefined || part.endMs === undefined || part.endMs <= part.startMs) return;
+      if (end !== undefined && part.startMs - end >= VAM_EXIT_QUIET_MS + runtime.sourceTailGraceMs) correction = true;
+      if (part === fragment && !correction) return; // A historical prefix or opening suffix.
+      end = Math.max(end ?? 0, part.endMs);
+    }
+    return correction ? end : undefined;
+  }
+
+  private observeEarlierCorrection(source: Turn, fragment: TranscriptFragment): void {
+    const earlier = this.pendingVoice?.earlier;
+    const reply = this.currentSession.activeTurn;
+    if (!reply || !this.audio.bufferedPlaybackEnabled ||
+        source.speaker === undefined || reply.speaker === undefined || reply.speaker === source.speaker ||
+        !/[\p{L}\p{N}]/u.test(fragment.text)) return;
+    const endMs = this.correctionEnd(source, fragment);
+    const translationStart = earliestFragmentStart(source.outputFragments);
+    const replyStart = reply.sourceFragments[0]?.startMs;
+    if (replyStart === undefined || endMs === undefined || (translationStart !== undefined && endMs <= translationStart)) return;
+    const gap = replyStart - endMs;
+    if (!this.pendingVoice && source.audioOutputStarted && source.sourceEndMs === replyStart &&
+        gap >= 0 && gap <= VAM_EXIT_QUIET_MS) {
+      // Without a raw restart, the reply already claimed this activation and may
+      // have detached the caption. Let the meter see the shared interval too.
+      this.observeMetrics(undefined, undefined, source.id);
+      return;
+    }
+    if (earlier?.turnId === source.id && earlier.candidateId === reply.id) earlier.candidateId = source.id;
+  }
+
+  private settleEarlierCorrection(): void {
+    const earlier = this.pendingVoice?.earlier;
+    const reply = this.currentSession.activeTurn;
+    if (!earlier || earlier.candidateId !== earlier.turnId || !reply || reply.id === earlier.turnId ||
+        reply.speaker === undefined || this.sourceRouter.hasPending) return;
+    const source = findSessionTurn(this.currentSession, earlier.turnId);
+    if (!source?.speaker || source.speaker === reply.speaker) return;
+    const translationStart = earliestFragmentStart(source.outputFragments);
+    const replyStart = reply.sourceFragments[0]?.startMs;
+    if (translationStart === undefined || replyStart === undefined) return;
+    // A reply may arrive between words of a correction. Wait for a turn or
+    // caption boundary so the entire correction contributes to the gap.
+    const end = this.correctionEnd(source);
+    const idle = VAM_EXIT_QUIET_MS + (earlier.separateOverlap === undefined ? 0 : runtime.sourceTailGraceMs);
+    if (end === undefined || end <= translationStart || replyStart - end < idle) return;
+    this.finishEarlierVoice(source.id);
+    this.finishBufferedVoice(true);
+    this.observeMetrics();
+  }
+
+  private observeRoutedSpeech(previous: Turn | undefined, fragment: TranscriptFragment): void {
+    const active = this.currentSession.activeTurn;
+    if (!active || !this.audio.bufferedPlaybackEnabled || (this.rawVoiceActive && !this.pendingVoice) ||
+        !/[\p{L}\p{N}]/u.test(fragment.text)) return;
+    // Both timestamps are on the provider timeline. An extension ending before
+    // this turn's translation started is still part of the original speech.
+    const end = fragment.endMs ?? fragment.startMs;
+    const pending = this.pendingVoice;
+    const earlier = pending?.earlier;
+    if (earlier?.candidateId) {
+      // The correction can still grow after the reply's first packet.
+      if (earlier.candidateId === earlier.turnId && active.id !== earlier.turnId) return;
+      // Both transcripts may belong to the second burst. Require the observed
+      // idle interval on the provider timeline, even for a speaker change.
+      const candidate = previous ?? findSessionTurn(this.currentSession, earlier.candidateId);
+      if (candidate?.id !== earlier.candidateId || active.speaker === undefined ||
+          candidate.sourceFragments.at(-1)?.endMs === undefined || fragment.startMs === undefined) return;
+      // Overlapping packets can end out of order.
+      const candidateEnd = candidate.sourceFragments.reduce((latest, part) => Math.max(latest, part.endMs ?? -Infinity), -Infinity);
+      const idle = VAM_EXIT_QUIET_MS + (earlier.separateOverlap === undefined ? 0 : runtime.sourceTailGraceMs);
+      if (fragment.startMs - candidateEnd < idle) return;
+      this.finishEarlierVoice(earlier.candidateId);
+      this.confirmBufferedSpeech(active.id);
+      return;
+    }
+    const closedId = earlier?.afterClose ? earlier.turnId :
+      !earlier && pending?.timer !== undefined ? pending.priorTurnId : undefined;
+    if (closedId && closedId !== active.id && active.speaker !== undefined) {
+      // ASR can open the reply before local VAD. Compare elapsed times from
+      // the same opening, including a soft word wholly after the prior idle.
+      const opening = findSessionTurn(this.currentSession, closedId);
+      const start = earliestFragmentStart(opening?.sourceFragments);
+      if (start !== undefined && fragment.endMs !== undefined && opening?.speechStartAtMs !== undefined) {
+        const afterIdle = opening.sourceIdleAtMs !== undefined && fragment.startMs !== undefined &&
+          fragment.startMs - start >= opening.sourceIdleAtMs - opening.speechStartAtMs;
+        const reachesOnset = active.speechStartAtMs !== undefined &&
+          fragment.endMs - start > active.speechStartAtMs - opening.speechStartAtMs;
+        if (afterIdle || reachesOnset) {
+          if (!earlier) this.finishBufferedVoice();
+          return this.confirmBufferedSpeech(active.id);
+        }
+        if (!earlier && (opening.sourceIdleAtMs === undefined ||
+            fragment.endMs - start > opening.sourceIdleAtMs - opening.speechStartAtMs)) return;
+      } else if (!earlier) return; // Hold ambiguous evidence for the next VAD onset.
+    }
+    if (earlier && earlier.turnId !== active.id && active.speaker !== undefined &&
+        !earlier.untimed && !this.pendingVoice?.continuationId && !this.deferredCorrection?.continuation) {
+      // The first reply after two bursts can belong to either one.
+      earlier.candidateId = this.deferredCorrection?.turnId ?? active.id;
+      return;
+    }
+    let continuation = false;
+    if (previous?.id === active.id) {
+      // ASR can finish the original source or a correction after the next voice
+      // starts. Even early output inside that suffix cannot establish a new burst.
+      const observedThrough = previous.sourceFragments.reduce((latest, part) =>
+        Math.max(latest, part.endMs ?? part.startMs ?? -Infinity), -Infinity);
+      if (end !== undefined && observedThrough >= end) return;
+      const gap = fragment.startMs !== undefined && previous.sourceFragments.some(part => part.endMs === observedThrough)
+        ? fragment.startMs - observedThrough : undefined;
+      // ASR may arrive after the translation even though speech resumed before
+      // playback. Adjacent timed packets can span both onsets just like one packet.
+      const restart = this.pendingVoice?.prePlaybackRestartMs;
+      const fullIdle = VAM_EXIT_QUIET_MS + runtime.sourceTailGraceMs;
+      if (!earlier && active.speaker !== undefined && this.pendingVoice?.priorTurnId === active.id &&
+          restart !== undefined && restart >= fullIdle && fragment.startMs !== undefined && fragment.endMs !== undefined) {
+        const opening = active.sourceFragments[0]?.startMs;
+        const spansPause = opening !== undefined && fragment.endMs - opening > restart &&
+          active.sourceFragments.every((part, i, parts) => part.startMs !== undefined && part.endMs !== undefined &&
+            part.endMs > part.startMs && (i === 0 || parts[i - 1]?.endMs === part.startMs));
+        if (spansPause || (gap !== undefined && gap >= fullIdle)) return this.confirmBufferedSpeech(active.id);
+      }
+      if (fragment.startMs !== undefined && fragment.startMs <= observedThrough) return;
+      // An older turn's shorter first packet identifies only its already measured opening.
+      if (!previous.sourceFragments.length && (!this.pendingVoice || this.pendingVoice.priorTurnId === active.id)) return;
+      // A gap too short for even a raw VAD restart cannot identify a new
+      // measured interval. A restart during source-tail grace is still possible.
+      if (gap !== undefined && gap < VAM_EXIT_QUIET_MS) return;
+      const start = earliestFragmentStart(previous.outputFragments);
+      continuation = gap === undefined ? start !== undefined && observedThrough > start
+        : gap < fullIdle;
+      if ((previous.audioOutputStarted || this.pendingVoice?.earlier) && (start === undefined || end === undefined)) {
+        // Audio can precede its caption. Wait for the provider timestamp before
+        // treating a delayed source tail as evidence of a new correction.
+        if (end !== undefined) {
+          // A suffix must not weaken a separate correction already awaiting its caption.
+          const prior = this.deferredCorrection;
+          this.deferredCorrection = { turnId: active.id, endMs: end,
+            continuation: continuation && (prior?.turnId !== active.id || prior.continuation) };
+        } else if (earlier?.turnId === active.id) {
+          // An untimed A suffix cannot establish whether the earlier burst was a correction.
+          earlier.untimed = true;
+        }
+        return;
+      }
+      if (start !== undefined && end !== undefined && end <= start) return;
+    }
+    this.confirmBufferedSpeech(active.id, continuation);
+  }
+
+  private confirmBufferedSpeech(turnId: string, continuation = false): void {
+    const mixed = this.deferredCorrection && !this.deferredCorrection.continuation &&
+      this.deferredCorrection.turnId !== turnId && !this.pendingVoice?.earlier;
+    this.deferredCorrection = undefined;
+    if (this.pendingVoice?.continuationId && this.pendingVoice.continuationId !== turnId && !this.pendingVoice.earlier) {
+      // Route the held correction before the handoff. The meter can then confirm
+      // it on a raw restart or leave the shared interval partial.
+      this.finishBufferedVoice();
+    }
+    // A continuation can be the delayed end of the last correction. Keep this
+    // interval provisional through the same caption window as a missing ASR.
+    if (this.pendingVoice?.earlier?.turnId === turnId && !continuation) this.pendingVoice.earlier.candidateId = turnId;
+    else if (this.pendingVoice && continuation) this.pendingVoice.continuationId = turnId;
+    else if (this.pendingVoice) {
+      this.finishBufferedVoice(true);
+      // A handoff before the first caption confirms speech, but cannot split
+      // one measured interval between a possible correction and the reply.
+      if (mixed) this.observeMetrics(undefined, undefined, null);
+    }
+    else if (!this.rawVoiceActive && (!continuation || this.transcriptFirst?.turnId !== turnId)) {
+      // A separate correction can supersede an ambiguous suffix before VAD.
+      this.transcriptFirst = { turnId, continuation };
+    }
+  }
+
+  private beginBufferedVoice(reported: boolean): void {
+    this.settleEarlierCorrection();
+    const active = this.currentSession.activeTurn;
+    const first = active?.speaker !== undefined && this.transcriptFirst?.turnId === active.id && !this.sourceRouter.hasPending
+      ? this.transcriptFirst : undefined;
+    this.transcriptFirst = undefined;
+    const pending = this.pendingVoice;
+    const afterClose = pending?.timer !== undefined && !pending.earlier;
+    const previousId = afterClose ? pending.priorTurnId : active?.id;
+    if (pending && previousId && (afterClose || pending.timer === undefined) &&
+        !pending.continuationId && !pending.earlier?.candidateId && !first) {
+      // ASR for either speaker can arrive after the next voice starts.
+      this.finishEarlierVoice();
+      // A raw restart within tail grace shares the same reported activation.
+      pending.earlier = { turnId: previousId, afterClose, separateOverlap: reported ? pending.overlap : undefined,
+        candidateId: afterClose ? active?.id : undefined };
+      if (reported) pending.overlap = this.playbackActive;
+      return;
+    }
+    this.finishBufferedVoice();
+    this.pendingVoice = { overlap: reported && this.playbackActive, priorTurnId: active?.id, continuationId: first?.turnId };
+    if (reported && !this.playbackActive && active?.sourceIdleAtMs !== undefined && !active.audioOutputStarted &&
+        active.speechStartAtMs !== undefined) {
+      // The reducer timestamps the first VAD onset with Date.now() and preserves it on resume.
+      this.pendingVoice.prePlaybackRestartMs = Date.now() - active.speechStartAtMs;
+    }
+    if (first && !first.continuation) {
+      // Start the same provisional interval as VAD-first speech. A handoff
+      // within this activation can still make its measured time ambiguous.
+      this.observeMetrics();
+      this.finishBufferedVoice(true);
+    }
+  }
+
+  private finishCaptionWindow(): void {
+    // The correction's turn may have closed before the reply transcript arrived.
+    this.settleEarlierCorrection();
+    const pending = this.pendingVoice;
+    if (pending?.earlier?.afterClose && this.currentSession.activeTurn) {
+      // Only the older interval's deadline expired. A timely reply can still
+      // be corroborated by the next transcript after the window.
+      pending.timer = undefined;
+      if (!pending.earlier.candidateId) this.finishEarlierVoice();
+    } else this.finishBufferedVoice();
+  }
+
+  private finishEarlierVoice(turnId?: string): void {
+    if (!this.pendingVoice?.earlier) return;
+    const { separateOverlap } = this.pendingVoice.earlier;
+    if (separateOverlap && !turnId) this.conversationMetrics.recordVamFalseActive();
+    if (separateOverlap === undefined && turnId) this.pendingVoice.overlap = false;
+    this.pendingVoice.earlier = undefined;
+    this.observeMetrics(undefined, undefined, turnId ?? null);
+  }
+
+  private finishBufferedVoice(routed = false): void {
+    this.transcriptFirst = undefined;
+    const pending = this.pendingVoice;
+    if (!pending) return;
+    const unplacedSpeech = pending.earlier?.candidateId;
+    this.finishEarlierVoice();
+    this.deferredCorrection = undefined;
+    this.pendingVoice = undefined;
+    if (pending.timer != null) window.clearTimeout(pending.timer);
+    if (!routed) {
+      if (pending.overlap && !pending.continuationId && !unplacedSpeech) this.conversationMetrics.recordVamFalseActive();
+      this.observeMetrics(undefined, undefined, pending.continuationId ?? null);
+    }
+  }
+
   private async handleVoiceActivity(event: AudioActivityEvent): Promise<void> {
     if (this.backgroundPaused || this.turnClosing || this.audio.playbackInputBlocked ||
         !["listening", "outputting"].includes(this.currentSession.state)) return;
@@ -1862,10 +2149,17 @@ export class SessionController {
       try {
         this.expireOutputDeadlines(Date.now());
         this.sourceVoiceActive = true;
-        if (this.playbackActive) this.conversationMetrics.recordVamFalseActive();
+        this.rawVoiceActive = true;
+        const active = this.currentSession.activeTurn;
+        if (this.audio.bufferedPlaybackEnabled && (this.playbackActive || active?.sourceIdleAtMs !== undefined ||
+            (!active && this.pendingVoice?.timer !== undefined))) {
+          this.beginBufferedVoice(true);
+        } else {
+          this.finishBufferedVoice();
+          if (this.playbackActive && !this.audio.bufferedPlaybackEnabled) this.conversationMetrics.recordVamFalseActive();
+        }
         this.dismissPresentedRecovery();
         this.clearCompletionTimer();
-        const active = this.currentSession.activeTurn;
         if (!active || (active.speaker === undefined && active.originalText.length > 0 && active.sourceIdleAtMs !== undefined)) {
           if (this.speechInputReady) {
             this.speechInputReady = false;
@@ -1895,11 +2189,11 @@ export class SessionController {
       return;
     }
     this.sourceVoiceActive = false;
+    this.rawVoiceActive = false;
     if (!this.currentSession.activeTurn) return;
     this.clearMaxSourceTimer();
     this.dispatch({ type: "SOURCE_IDLE" });
     this.speechInputReady = true;
-    // Local queued playback independently blocks microphone capture until its echo tail ends.
     await this.considerTurnCompletion(Date.now());
   }
 
@@ -1911,6 +2205,7 @@ export class SessionController {
     this.lastPlaybackEdgeAt = Date.now();
     this.playbackActive = event.active;
     if (event.retired) {
+      this.transcriptFirst = undefined;
       this.playbackTurnId = undefined;
       this.maybeFinishLeftoverOutputDrain();
       return;
@@ -1944,6 +2239,9 @@ export class SessionController {
         this.playbackTurnId = undefined;
         return;
       }
+      // An earlier turn can start playing after the reply transcript but before
+      // its local voice edge. Only the reply's own playback retires that evidence.
+      if (previous?.id !== target.id && this.transcriptFirst?.turnId === target.id) this.transcriptFirst = undefined;
       this.playbackTurnId = target.id;
       this.dispatch({ type: "AUDIO_STARTED", nowMs: event.atMs, turnId: target.id });
       if (considerCompletion && event.owned && previous?.id !== target.id) await this.considerTurnCompletion(Date.now());
@@ -1974,13 +2272,20 @@ export class SessionController {
       return;
     }
     const turns = [...(this.currentSession.pendingTurns ?? []), ...(this.currentSession.activeTurn ? [this.currentSession.activeTurn] : [])];
+    // A pending word can temporarily detach a playing source's caption. Evaluate
+    // sources first so a standalone caption can settle as soon as its candidates do.
+    const waitingAudio = this.sourceRouter.hasPending ? new Set<string>() : undefined;
+    if (waitingAudio) turns.sort((a, b) => Number(!!a.translationOnly) - Number(!!b.translationOnly));
     let retryAtMs = nextDeadline;
     for (const turn of turns) {
+      if (turn.translationOnly && waitingAudio?.size && this.attribution.outputs.some(output =>
+          output.id === turn.id && output.candidateIds.some(id => waitingAudio.has(id)))) continue;
       const completionSnapshot = buildTurnCompletionSnapshot({ turn, playbackActive: this.playbackActive && this.playbackTurnId === turn.id, nowMs });
       const decision = evaluateTurnCompletion(completionSnapshot, nowMs);
       const wait = { turnId: turn.id, decision: decision.kind, ...completionSnapshot, ...(decision.kind === "continue" && decision.retryAtMs !== undefined ? { retryAtMs: decision.retryAtMs } : {}) };
       this.observeTurnWait(wait);
       if (decision.kind === "continue") {
+        if (!turn.translationOnly && completionSnapshot.audioStarted) waitingAudio?.add(turn.id);
         if (decision.retryAtMs !== undefined) retryAtMs = Math.min(retryAtMs ?? Infinity, decision.retryAtMs);
         continue;
       }
@@ -2033,6 +2338,8 @@ export class SessionController {
   }
 
   private closeCompletedTurn(turn: Turn): void {
+    if (this.pendingVoice?.earlier?.turnId === turn.id ||
+        (this.pendingVoice?.timer !== undefined && this.currentSession.activeTurn?.id === turn.id)) this.settleEarlierCorrection();
     const replacingLanguage = this.pendingInterlocutorLanguage !== undefined &&
       (!this.currentSession.activeTurn || this.currentSession.activeTurn.id === turn.id) &&
       !(this.currentSession.pendingTurns?.some(pending => pending.id !== turn.id));
@@ -2348,6 +2655,9 @@ export class SessionController {
   }
 
   private resetTranscriptRouting(): void {
+    if (this.pendingVoice?.timer !== undefined) this.settleEarlierCorrection();
+    this.finishBufferedVoice();
+    this.deferredCorrection = undefined;
     this.dialogueTranscript.seal();
     if (this.sourceFragmentTimer !== null) window.clearTimeout(this.sourceFragmentTimer);
     if (this.outputFragmentTimer !== null) window.clearTimeout(this.outputFragmentTimer);
@@ -2369,6 +2679,8 @@ export class SessionController {
     this.latestSourceTurnId = undefined;
     this.lastOutputSide = undefined;
     this.sourceVoiceActive = undefined;
+    this.rawVoiceActive = undefined;
+    this.voiceOverlappedPlayback = false;
     this.resumedSourceIdle = undefined;
   }
 
@@ -3425,7 +3737,24 @@ export class SessionController {
     const previousTurn = "turnId" in action ? findSessionTurn(this.currentSession, action.turnId) : this.currentSession.activeTurn;
     const previousUnfinished = [...(this.currentSession.pendingTurns ?? []),
       ...(this.currentSession.activeTurn ? [this.currentSession.activeTurn] : [])];
+    const previousActive = this.currentSession.activeTurn;
     this.currentSession = sessionReducer(this.currentSession, action);
+    if ((action.type === "SOURCE_ACTIVE" || action.type === "SOURCE_HANDOFF" || action.type === "SOURCE_FRAGMENT" ||
+         (action.type === "SOURCE_TARGETED_FRAGMENT" && action.turnId === previousActive?.id)) && action.fragment) {
+      this.observeRoutedSpeech(previousActive, action.fragment);
+    } else if (action.type === "SOURCE_TARGETED_FRAGMENT") {
+      const source = findSessionTurn(this.currentSession, action.turnId);
+      if (source) this.observeEarlierCorrection(source, action.fragment);
+    }
+    if (!this.currentSession.activeTurn && this.pendingVoice && this.pendingVoice.timer === undefined &&
+        ["TURN_CLOSED", "TURN_FAILED", "OUTPUT_DEADLINE"].includes(action.type)) {
+      // Playback can settle before ASR. A prefix already in the router has its own flush deadline.
+      const pending = this.pendingVoice;
+      pending.timer = window.setTimeout(() => {
+        pending.timer = null;
+        if (!this.sourceRouter.hasPending) this.finishCaptionWindow();
+      }, runtime.captionIdleMs);
+    }
     const target = "turnId" in action ? action.turnId : this.currentSession.activeTurn?.id;
     observe(this.live.journal, "app.state", { action: action.type, from, to: this.currentSession.state, generation: this.sessionGeneration,
       turnId: target, speaker: "speaker" in action ? action.speaker : target ? findSessionTurn(this.currentSession, target)?.speaker : undefined,
@@ -3473,8 +3802,38 @@ export class SessionController {
     } catch { console.error("Product measurement unavailable"); }
   }
 
+  private speechHandoff(): SpeechHandoff | undefined {
+    if (!this.audio.bufferedPlaybackEnabled || !["listening", "outputting"].includes(this.currentSession.state)) return;
+    const { activeTurn, pendingTurns, recentTurns } = this.currentSession;
+    // A new onset before completion resumes the old turn until ASR identifies
+    // the speaker. Use the same idle edge that a later handoff restores.
+    const resumed = activeTurn && this.resumedSourceIdle?.turnId === activeTurn.id ? this.resumedSourceIdle : undefined;
+    if (this.pendingVoice && !resumed) return;
+    const reply = resumed ? undefined : activeTurn;
+    const open = resumed ? activeTurn : reply && pendingTurns?.findLast(t => !t.translationOnly);
+    const turn = open ?? recentTurns.findLast(t => !t.translationOnly);
+    const idleAtMs = resumed?.atMs ?? turn?.sourceIdleAtMs;
+    if (!turn?.audioOutputStarted || idleAtMs === undefined || turn.speechStartAtMs === undefined) return;
+    if (!open && (turn.status !== "completed" || turn.turnCompletedAtMs === undefined ||
+        (!this.sourceRouter.hasPending && Date.now() >= turn.turnCompletedAtMs + runtime.captionIdleMs))) return;
+    const replyStart = reply?.sourceFragments[0]?.startMs;
+    // A VAD-only turn has no provider boundary yet. Its first packet may
+    // still identify a reply inside the preceding correction.
+    if (reply?.sourceFragments.length && (replyStart === undefined || turn.sourceEndMs !== replyStart)) return;
+    // Voice extending beyond the last transcribed word can include a reply in
+    // the same activation. Compare elapsed spans, excluding the local VAD tail.
+    const start = earliestFragmentStart(turn.sourceFragments);
+    const end = this.correctionEnd(turn);
+    if (start === undefined || end === undefined) return;
+    const spokenThrough = start + (idleAtMs - turn.speechStartAtMs) - VAM_EXIT_QUIET_MS - runtime.sourceTailGraceMs;
+    // A reply already inside that interval cannot belong to a future VAD onset.
+    if (spokenThrough > end && (replyStart === undefined || replyStart < spokenThrough)) {
+      return { turnId: turn.id, shared: replyStart !== undefined };
+    }
+  }
+
   /** Observe facts only. These hooks never change product states, thresholds, or audio gates. */
-  private observeMetrics(completedTurnId?: string, sample?: AudioActivityEvent & { reset?: boolean }): void {
+  private observeMetrics(completedTurnId?: string, sample?: AudioActivityEvent & { reset?: boolean }, turnId = this.currentSession.activeTurn?.id ?? null): void {
     if (typeof this.live.observeProductMetrics !== "function") return;
     try {
       const track = this.audio.getCaptureStream()?.getAudioTracks()[0];
@@ -3487,7 +3846,10 @@ export class SessionController {
         interpreterReady: this.enteredInterpreter, mediaReady,
         interpreterPromptId: this.live.interpreterPromptId,
         speechEligible: visible && mediaReady && this.enteredInterpreter && ["listening", "outputting"].includes(this.currentSession.state) && track?.enabled === true && this.live.inputMeteringReady,
-        counters, turnId: this.currentSession.activeTurn?.id, completedTurnId,
+        counters, turnId: turnId ?? undefined, completedTurnId,
+        awaitingSpeaker: this.pendingVoice !== undefined,
+        awaitingEarlierSpeaker: this.pendingVoice?.earlier !== undefined,
+        handoff: this.speechHandoff(),
         ...(sample?.reset ? { resetSpeech: true } : sample ? { sample: { active: sample.active, atMs: sample.atMs } } : {}),
       });
     } catch { console.error("Product measurement unavailable"); }

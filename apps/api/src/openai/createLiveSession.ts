@@ -1,6 +1,8 @@
 import OpenAI from "openai";
 import { SILENT_PRE_INTERPRETER_PROMPT } from "../prompts.js";
 
+export const LIVE_MODEL = "gpt-live-1.2";
+
 export interface LiveSessionResponse {
   session: { id: string; expires_at?: number };
   transport: { type: "webrtc"; sdp: string };
@@ -15,7 +17,8 @@ export function makeLiveSessionCreator(
   return async function createLiveSession(sdp: string, context?: LiveCreationContext) {
     const body = {
       session: {
-        model: "gpt-live-1",
+        model: LIVE_MODEL,
+        speech_eagerness: "low" as const,
         instructions: SILENT_PRE_INTERPRETER_PROMPT,
         store: false,
         audio: { output: { voice: "marin" } },

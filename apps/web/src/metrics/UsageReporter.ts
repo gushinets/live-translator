@@ -1,11 +1,14 @@
 import { ActiveTimeMetrics, type ActivityState } from "./ActiveTimeMetrics";
-import { SourceSpeechMetrics, type SpeechSample } from "./SourceSpeechMetrics";
+import { SourceSpeechMetrics, type SpeechHandoff, type SpeechSample } from "./SourceSpeechMetrics";
 import { COUNTER_NAMES, type MetricCounters, type UsageObservation, type UsageReport, type AppMetricsReport } from "./UsageTypes";
 import type { UsageOutbox } from "./UsageOutbox";
 import { CLIENT_BUILD_ID } from "../config/BuildInfo";
 export interface ProductObservation extends ActivityState {
   atMs: number; speechEligible: boolean; counters: MetricCounters;
   interpreterPromptId?: string;
+  awaitingSpeaker?: boolean;
+  awaitingEarlierSpeaker?: boolean;
+  handoff?: SpeechHandoff;
   turnId?: string; completedTurnId?: string; sample?: SpeechSample; resetSpeech?: boolean;
 }
 const usableSeconds = (s: unknown): s is number => typeof s === "number" && Number.isFinite(s) && s >= 0;
@@ -59,6 +62,8 @@ export class UsageReporter {
     this.active.update(observation, observation.atMs);
     this.speech.transition(observation.speechEligible, observation.atMs);
     if (observation.resetSpeech) this.speech.reset(observation.atMs);
+    this.speech.observeTurn(observation.turnId, observation.awaitingSpeaker === true && !observation.resetSpeech,
+      observation.awaitingEarlierSpeaker, observation.handoff);
     if (observation.sample) this.speech.sample(observation.sample, observation.speechEligible, observation.turnId);
     if (observation.completedTurnId) this.speech.complete(observation.completedTurnId);
     if (observation.interpreterReady && this.interpreterReadyObservedAt === undefined) {
@@ -84,6 +89,7 @@ export class UsageReporter {
   private finalize(): void {
     if (this.finalized) return;
     const now = this.now(); this.speech.transition(false, now); this.active.finish(now);
+    this.speech.observeTurn(undefined, false);
     this.finalized = true; this.stop();
   }
   private stop(): void {

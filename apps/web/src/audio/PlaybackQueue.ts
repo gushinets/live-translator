@@ -7,12 +7,12 @@ import {
 /** PCM stays in memory for this media generation only. No transcript-based timing. */
 export class PlaybackQueue {
   onPlaybackTurn: ((turnId: string | undefined, active: boolean) => void) | null = null;
-  private readonly owners: Array<{ turnId: string | undefined; count: number; span: number }> = [];
+  private readonly owners: Array<{ turnId: string | undefined; count: number; span: number; leadingQuiet: number }> = [];
   private readonly captionTurns = new Set<string>();
   private inputTurnId: string | undefined;
   private inputSpan = 0;
-  private lastIncomingSpan: number | undefined;
-  private incomingQuiet = 0;
+  private captionState: "pending" | "possiblyLate" | "carried" | undefined;
+  private incomingQuiet: number | undefined;
   private playedTurnId: string | undefined;
   private playing = false;
   private playedQuiet = 0;
@@ -37,11 +37,14 @@ export class PlaybackQueue {
   private prerollWrite = 0;
   private prerollCount = 0;
   private prerollHold = 0;
+  private broadbandOnsetSamples = 0;
   private tail = 0;
   private quiet = 0;
   private audible = false;
   private enabled = false;
-  private playbackAllowed = true;
+  private playbackAllowed: boolean | undefined;
+  private playbackSpan: number | undefined;
+  private holdNextSpan = false;
   private speaking = false;
   private failed = false;
 
@@ -57,10 +60,20 @@ export class PlaybackQueue {
   }
 
   get pending(): boolean { return this.count > 0; }
+  private get sourceQuiet(): boolean { return !this.speaking && this.quiet >= this.sampleRate * .3; }
   get readyForPlayback(): boolean {
-    return this.audible && !this.failed && this.pending && !this.speaking && this.quiet >= this.sampleRate * .3;
+    return this.audible && !this.failed && this.pending && this.sourceQuiet;
   }
-  setPlaybackAllowed(allowed: boolean): void { this.playbackAllowed = allowed; }
+  get waitingForNextGrant(): boolean {
+    return this.holdNextSpan && this.playbackSpan !== (this.owners[0]?.span ?? this.inputSpan);
+  }
+  setPlaybackAllowed(allowed: boolean): void {
+    this.playbackAllowed = allowed;
+    // A grant can start with decoder noise. Only shift() can claim that word once its onset plays.
+    const first = this.owners[0];
+    this.playbackSpan = first?.leadingQuiet === 0 ? first.span : undefined;
+    this.holdNextSpan = false;
+  }
   setTurn(turnId: string | undefined): void {
     if (turnId !== undefined) {
       // Caption continuations and historical corrections never claim another PCM span.
@@ -79,14 +92,23 @@ export class PlaybackQueue {
       return;
     }
     if (this.inputTurnId !== turnId) {
-      this.inputSpan++;
+      // A late first label changes ownership only for future samples, not the
+      // playback grant for continuous audio. A known owner change is a boundary.
+      if (this.inputTurnId !== undefined && this.captionState !== "carried") this.inputSpan++;
+      // A caption on unlabelled PCM can be its late label or the next owner.
+      this.captionState = turnId === undefined ? undefined :
+        this.inputTurnId === undefined && this.incomingQuiet !== undefined ? "possiblyLate" : "pending";
       this.inputTurnId = turnId;
     }
   }
   setEnabled(enabled: boolean): void { this.enabled = enabled; }
   setSpeaking(speaking: boolean): void {
     this.speaking = speaking;
-    if (speaking) this.quiet = 0;
+    if (speaking) {
+      this.quiet = 0;
+      // Finish the current phrase, even if a separate one is already queued behind it.
+      if (this.enabled && this.playbackAllowed) this.holdNextSpan = true;
+    }
   }
   setAudible(audible: boolean): void {
     this.audible = audible;
@@ -98,11 +120,15 @@ export class PlaybackQueue {
     this.captionTurns.clear();
     this.inputTurnId = this.playedTurnId = undefined;
     this.playing = false;
-    this.playedQuiet = this.incomingQuiet = this.inputSpan = 0;
-    this.lastIncomingSpan = undefined;
+    this.holdNextSpan = false;
+    this.playbackSpan = undefined;
+    this.playedQuiet = this.inputSpan = 0;
+    this.incomingQuiet = undefined;
+    this.captionState = undefined;
     this.energy = this.energySum = this.differenceEnergy = this.previousSample = this.energySamples = 0;
     this.noiseFloor = VAM_WARMUP_RMS_MAX;
     this.quietSpeech = this.broadbandPrefix = false;
+    this.broadbandOnsetSamples = 0;
     this.noiseRiseSamples = 0;
     this.noiseRiseFloor = Infinity;
   }
@@ -114,14 +140,14 @@ export class PlaybackQueue {
       const value = input?.[i] ?? 0;
       const voiced = this.observeEnergy(value);
       if (this.prerollHold > 0) this.prerollHold--;
-      this.observeIncoming(voiced);
-      const held = this.enabled && (!this.playbackAllowed || this.speaking || this.quiet < this.sampleRate * .3);
+      const held = this.enabled && (!(this.playbackAllowed ?? this.sourceQuiet) || this.waitingForNextGrant);
       if (!this.speaking) this.quiet++;
       if (!this.enabled && this.count === 0) {
         // Default streaming path: no noise gate or added delay.
+        this.observeIncoming(voiced);
         output[i] = value;
         this.observePlayed(value, this.inputTurnId);
-        this.prerollCount = this.prerollHold = this.tail = 0;
+        this.prerollCount = this.prerollHold = this.broadbandOnsetSamples = this.tail = 0;
         continue;
       }
       // Free the outgoing slot before receiving another sample, including a synthetic silent tail.
@@ -132,11 +158,15 @@ export class PlaybackQueue {
       }
       // Keep quiet phonemes around speech, but don't queue minutes of dead air.
       if (voiced) {
-        for (let n = this.prerollCount; n > 0; n--)
-          this.push(this.preroll[(this.prerollWrite - n + this.preroll.length) % this.preroll.length]!);
-        this.prerollCount = this.prerollHold = 0;
+        for (let n = this.prerollCount; n > 0; n--) {
+          const sample = this.preroll[(this.prerollWrite - n + this.preroll.length) % this.preroll.length]!;
+          // A confirmed word may start with a quiet vowel or an earlier unvoiced consonant.
+          const consonant = n <= this.broadbandOnsetSamples && Math.abs(sample) > this.noiseFloor * VAM_ACTIVE_NOISE_MULTIPLIER;
+          this.push(sample, consonant || (this.quietSpeech && n < this.energyFrameSamples && sample !== 0));
+        }
+        this.prerollCount = this.prerollHold = this.broadbandOnsetSamples = 0;
         this.tail = this.tailSamples;
-        this.push(value);
+        this.push(value, true);
       } else if (this.tail > 0) {
         this.tail--;
         this.push(value);
@@ -145,8 +175,11 @@ export class PlaybackQueue {
         this.prerollWrite = (this.prerollWrite + 1) % this.preroll.length;
         // A brief closure must not erase an onset still inside the finite ring.
         if (this.broadbandPrefix) this.prerollHold = this.tailSamples;
+        if (this.broadbandOnsetSamples && ++this.broadbandOnsetSamples > this.preroll.length) this.broadbandOnsetSamples = 0;
         this.prerollCount = Math.min(this.prerollCount + 1, this.prerollHold > 0 ? this.preroll.length : this.prerollSamples);
       }
+      // Keep the final captured tail sample in its original span.
+      this.observeIncoming(voiced);
       if (!held && !dequeued && this.count > 0) {
         output[i] = this.shift();
         dequeued = true;
@@ -186,6 +219,11 @@ export class PlaybackQueue {
           if (!this.broadbandPrefix) this.noiseFloor = candidate < this.noiseFloor ? candidate
             : this.noiseFloor + this.noiseRiseAlpha * (candidate - this.noiseFloor);
           else {
+            // Remember a rise above the learned broadband floor only within preroll.
+            // Steady decoder noise ages out without ever opening the playback gate.
+            if (!this.broadbandOnsetSamples && candidate > this.noiseFloor * VAM_QUIET_NOISE_MULTIPLIER) {
+              this.broadbandOnsetSamples = this.energyFrameSamples - 1;
+            }
             // Keep rising broadband levels provisional for the 250 ms prefix.
             // Its minimum retains the earlier floor when a louder consonant
             // starts during an established noise interval; falls apply at once.
@@ -213,14 +251,19 @@ export class PlaybackQueue {
   private observeIncoming(voiced: boolean): void {
     if (voiced) {
       this.incomingQuiet = 0;
-      this.lastIncomingSpan = this.inputSpan;
-    } else if (this.lastIncomingSpan !== undefined &&
-        ++this.incomingQuiet === this.tailSamples &&
-        this.lastIncomingSpan === this.inputSpan) {
+      if (this.captionState !== "carried") this.captionState = undefined;
+    } else if (this.incomingQuiet !== undefined && ++this.incomingQuiet === this.tailSamples) {
       // The captured tail ends here; played-idle timing must not join the next phrase to this owner.
       // ponytail: raw gaps shorter than the capture tail need provider turn IDs for exact ownership.
       this.inputSpan++;
-      this.inputTurnId = undefined;
+      this.incomingQuiet = undefined;
+      // Keep caption-first ownership, but a label carried across an unlabelled
+      // tail cannot prove a second boundary inside the next continuous phrase.
+      if (this.captionState === "possiblyLate") this.captionState = "carried";
+      else if (this.captionState !== "pending") {
+        this.inputTurnId = undefined;
+        this.captionState = undefined;
+      }
     }
   }
 
@@ -229,6 +272,10 @@ export class PlaybackQueue {
     this.read = (this.read + 1) % this.samples.length;
     this.count--;
     const owner = this.owners[0]!;
+    // Silent preroll cannot claim the current grant for the next phrase.
+    // Use the capture detector so even speech below the playback VAD floor qualifies.
+    if (owner.leadingQuiet > 0) owner.leadingQuiet--;
+    else this.playbackSpan = owner.span;
     if (--owner.count === 0) this.owners.shift();
     this.observePlayed(value, owner.turnId);
     return value;
@@ -248,7 +295,7 @@ export class PlaybackQueue {
     }
   }
 
-  private push(value: number): void {
+  private push(value: number, voiced = false): void {
     if (this.count === this.samples.length) {
       this.clear();
       this.failed = true;
@@ -257,7 +304,9 @@ export class PlaybackQueue {
     this.samples[(this.read + this.count) % this.samples.length] = value;
     this.count++;
     const owner = this.owners.at(-1);
-    if (owner && owner.span === this.inputSpan) owner.count++;
-    else this.owners.push({ turnId: this.inputTurnId, count: 1, span: this.inputSpan });
+    if (owner && owner.span === this.inputSpan && owner.turnId === this.inputTurnId) {
+      if (!voiced && owner.leadingQuiet === owner.count) owner.leadingQuiet++;
+      owner.count++;
+    } else this.owners.push({ turnId: this.inputTurnId, count: 1, span: this.inputSpan, leadingQuiet: voiced ? 0 : 1 });
   }
 }
