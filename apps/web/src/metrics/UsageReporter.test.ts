@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { appMetricsSchema } from "../../../api/src/accounting/mergeUsage";
 import { UsageReporter, type ProductObservation } from "./UsageReporter";
 const ready: ProductObservation = { atMs: 0, visible: true, state: "listening", interpreterReady: true, mediaReady: true, speechEligible: true, counters: {} };
 it("reports the prompt only after the transport supplies an acknowledged template ID", async () => {
@@ -23,6 +24,51 @@ it("binds immutable attempt identity, freezes app metrics and still sends a late
   expect(out.enqueue.mock.calls.at(-1)).toEqual(["old-id", "c", { schemaVersion: 1, providerClosed: { seconds: 46 }, clientMetadata: { clientBuildId: "development" } }]);
 });
 describe("per-provider application totals", () => {
+  it("keeps a completed correction within accepted speech at fractional sample times", async () => {
+    let now = 0;
+    const out = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn(), noProvider: vi.fn() };
+    const reporter = new UsageReporter("id", "c", out, { now: () => now, automatic: false });
+    const sample = (atMs: number, active: boolean, awaitingSpeaker = false) => {
+      now = atMs;
+      reporter.observeProduct({ ...ready, atMs, turnId: "A", awaitingSpeaker, sample: { active, atMs } });
+    };
+    // The opening lasts 1000.2 ms. The 1249.8 ms correction routes back to A after 500 ms.
+    for (let i = 0; i < 20; i++) sample(1000.2 + i * 50, true);
+    for (let i = 0; i < 20; i++) sample(2000.4 + i * 50, false);
+    for (let i = 0; i < 25; i++) sample(3000.4 + i * 50, true, i < 10);
+    for (let i = 0; i < 20; i++) sample(4250.2 + i * 50, false);
+    reporter.observeProduct({ ...ready, atMs: now, completedTurnId: "A" });
+    reporter.observeUsage({ kind: "provider_closed", seconds: 6 });
+    await reporter.idle();
+    const app = out.enqueue.mock.calls.at(-1)![2].app;
+    expect(app).toMatchObject({
+      acceptedSourceSpeechMs: 2250, completedSourceSpeechMs: 2250,
+      speechMeasurementStatus: "complete", appMetricsFinalized: true,
+    });
+    expect(appMetricsSchema.parse(app)).toEqual(app);
+  });
+
+  it("credits the final sample once when a routed turn completes between samples", async () => {
+    let now = 0;
+    const out = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn(), noProvider: vi.fn() };
+    const reporter = new UsageReporter("id", "c", out, { now: () => now, automatic: false });
+    const pending = { ...ready, awaitingSpeaker: true, turnId: "A" };
+    reporter.observeProduct({ ...pending, sample: { active: true, atMs: 0 } });
+    reporter.observeProduct({ ...pending, atMs: 50, sample: { active: true, atMs: 50 } });
+    reporter.observeProduct({ ...ready, atMs: 60, turnId: "A" });
+    reporter.observeProduct({ ...ready, atMs: 75, completedTurnId: "A" });
+    now = 100;
+    reporter.observeProduct({ ...ready, atMs: now, sample: { active: false, atMs: now } });
+    reporter.observeUsage({ kind: "checkpoint", seconds: 1 });
+    await reporter.idle();
+    const totals = { acceptedSourceSpeechMs: 100, completedSourceSpeechMs: 100, speechMeasurementStatus: "complete" };
+    expect(out.enqueue.mock.calls.at(-1)![2].app).toMatchObject(totals);
+    reporter.observeProduct({ ...ready, atMs: now, completedTurnId: "A" });
+    reporter.observeUsage({ kind: "provider_closed", seconds: 1 });
+    await reporter.idle();
+    expect(out.enqueue.mock.calls.at(-1)![2].app).toMatchObject({ ...totals, appMetricsFinalized: true });
+  });
+
   it.each(["close", "reset", "routed"])("keeps adjacent metered intervals independent through %s", async boundary => {
     let now = 0;
     const out = { enqueue: vi.fn().mockResolvedValue(undefined), finishProducer: vi.fn(), noProvider: vi.fn() };
